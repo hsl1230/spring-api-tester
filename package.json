@@ -1,0 +1,118 @@
+{
+  "name": "spring-api-tester",
+  "displayName": "Spring API Tester",
+  "description": "Scans workspace for Spring Boot REST endpoints and lets you test via HTTP Forge",
+  "version": "0.1.0",
+  "publisher": "henry-huang",
+  "icon": "resources/spring-icon.png",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.99.3"
+  },
+  "keywords": [
+    "postman",
+    "spring boot",
+    "spring",
+    "spring API",
+    "spring boot API",
+    "free postman alternative",
+    "postman replacement",
+    "thunder client",
+    "postman import",
+    "http",
+    "api",
+    "testing",
+    "rest-client",
+    "rest",
+    "insomnia",
+    "request",
+    "api-client",
+    "http-client",
+    "api testing",
+    "api development",
+    "graphql",
+    "collection runner"
+  ],
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "workspaceContains:**/*.java"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "clean": "rm -rf out",
+    "esbuild-base": "node esbuild.js",
+    "build": "npm run esbuild-base",
+    "build:dev": "npm run esbuild-base",
+    "build:prod": "npm run esbuild-base -- --production",
+    "compile": "npm run build:dev",
+    "watch": "npm run esbuild-base -- --watch",
+    "compile:tsc": "tsc -p ./",
+    "watch:tsc": "tsc -watch -p ./",
+    "package": "npm run clean && npm run build:prod && vsce package",
+    "package:dev": "npm run clean && npm run build:dev && vsce package",
+    "prepare": "npm run compile"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "springApiTester.list",
+        "title": "Spring API Tester: List Endpoints"
+      },
+      {
+        "command": "springApiTester.generateSpec",
+        "title": "Spring API Tester: Generate API Spec"
+      },
+      {
+        "command": "springApiTester.showApiPanel",
+        "title": "Spring API Tester: Show API Panel"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "springApiTester",
+          "title": "Spring API",
+          "icon": "resources/spring-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "springApiTester": [
+        {
+          "id": "springApiTester.apiView",
+          "name": "API",
+          "icon": "resources/spring-icon.svg",
+          "when": "workspaceFolderCount > 0"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "springApiTester.apiView",
+        "contents": "No Spring Boot controllers found.\n[Scan Workspace](command:springApiTester.list)"
+      }
+    ]
+  },
+  "dependencies": {
+    "java-parser": "^3.0.1",
+    "js-yaml": "^4.1.0",
+    "lodash": "^4.17.23"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/henry-huang/spring-api-tester"
+  },
+  "devDependencies": {
+    "@types/node": "^20.x",
+    "@types/vscode": "^1.60.0",
+    "@vscode/test-electron": "^2.5.2",
+    "canvas": "^3.2.1",
+    "esbuild": "^0.27.3",
+    "typescript": "^5.0.0"
+  },
+  "extensionDependencies": [
+    "henry-huang.http-forge"
+  ]
+}
