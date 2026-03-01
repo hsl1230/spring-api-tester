@@ -1,17 +1,17 @@
 import * as vscode from 'vscode';
 import { ApiPanel } from './services/apiPanel';
 import { ApiTreeProvider } from './services/apiTreeProvider';
-import { AppNameResolver } from './services/appNameResolver';
 import { BodyGenerator } from './services/bodyGenerator';
 import { CommandRegistrar } from './services/commandRegistrar';
 import { EndpointParser } from './services/endpointParser';
 import { FileWatcher } from './services/fileWatcher';
 import { ForgeService } from './services/forgeService';
 import { SpecGenerator } from './services/specGenerator';
+import { SpringAppResolver } from './services/springAppResolver';
 
 export function activate(context: vscode.ExtensionContext) {
-    const parser = new EndpointParser();
-    const nameResolver = new AppNameResolver();
+    const appResolver = new SpringAppResolver();
+    const parser = new EndpointParser(appResolver);
     const treeProvider = new ApiTreeProvider();
     const bodyGen = new BodyGenerator();
     const specGen = new SpecGenerator(bodyGen);
@@ -23,7 +23,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     const registrar = new CommandRegistrar(
         parser,
-        nameResolver,
+        appResolver,
         treeProvider,
         bodyGen,
         specGen,
@@ -32,14 +32,14 @@ export function activate(context: vscode.ExtensionContext) {
     );
     registrar.register(context);
 
-    // Watch Java files for changes — invalidates body cache and refreshes tree
-    const fileWatcher = new FileWatcher(parser, treeProvider, bodyGen);
+    // Watch Java files and application.properties for changes
+    const fileWatcher = new FileWatcher(parser, treeProvider, bodyGen, appResolver);
     context.subscriptions.push(fileWatcher);
 
-    // populate tree immediately on activation in case the view is already open
-    parser.parseControllers().then(ctrls => {
-        if (ctrls.length > 0) {
-            treeProvider.refresh(ctrls);
+    // populate tree immediately on activation
+    parser.parseApps().then(apps => {
+        if (apps.length > 0) {
+            treeProvider.refresh(apps);
         }
     });
 }

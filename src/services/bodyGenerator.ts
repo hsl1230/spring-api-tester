@@ -1,11 +1,345 @@
-import { parse as javaParser } from 'java-parser';
 import * as vscode from 'vscode';
+import { findJavaTypeFiles } from '../utils/fileUtils';
+
+// ════════════════════════════════════════════════════════════════════════
+//  Types
+// ════════════════════════════════════════════════════════════════════════
+
+/** A parsed property ready for example-value generation. */
+interface ParsedProperty {
+    /** JSON key name (after @JsonProperty override). */
+    jsonKey: string;
+    /** Java type string (e.g. "String", "List<Integer>"). */
+    type: string;
+    /** Raw annotation lines for extracting example values / formats. */
+    annotationLines: string[];
+}
+
+/** Strategy for extracting serialisable properties from a Java class. */
+interface ClassParsingStrategy {
+    parse(text: string, className: string): ParsedProperty[];
+}
+
+// ════════════════════════════════════════════════════════════════════════
+//  Shared helpers (used by both strategies)
+// ════════════════════════════════════════════════════════════════════════
+
+/** Extract @JsonProperty("name") override from annotation lines. */
+function extractJsonPropertyName(annotationLines: string[]): string | undefined {
+    for (const line of annotationLines) {
+        if (!/@JsonProperty\b/.test(line)) continue;
+        const m = /\bvalue\s*=\s*"([^"]*)"/.exec(line) || /@JsonProperty\(\s*"([^"]*)"/.exec(line);
+        if (m) return m[1];
+    }
+    return undefined;
+}
+
+/** Match a field declaration line and return access / type / name. */
+function matchFieldDeclaration(trimmed: string): { access: string; type: string; name: string } | null {
+    const m = /(?:(private|public|protected)\s+)?([A-Za-z0-9_<>,\s\[\]?]+?)\s+([A-Za-z0-9_]+)\s*(?:=.*)?;/.exec(trimmed);
+    if (!m) return null;
+    const ftype = m[2].replace(/\b(final)\b/g, '').trim().replace(/@\w+\s*/g, '').trim();
+    const fname = m[3];
+    if (!ftype || !fname || /^(class|interface|enum|return|if|for|while|void)\b/.test(ftype)) return null;
+    return { access: m[1] || '', type: ftype, name: fname };
+}
+
+/** Collect all @Annotation names from a set of raw annotation lines. */
+function collectAnnotationNames(lines: string[]): string[] {
+    return lines.flatMap(l => [...l.matchAll(/@(\w+)/g)].map(m => m[1]));
+}
+
+/** Test whether an annotation-only line (no field / method declaration). */
+function isAnnotationLine(trimmed: string): boolean {
+    return /^@\w+/.test(trimmed)
+        && !/(?:private|public|protected)\s/.test(trimmed)
+        && !trimmed.includes(';');
+}
+
+// ════════════════════════════════════════════════════════════════════════
+//  Strategy: Lombok classes
+// ════════════════════════════════════════════════════════════════════════
+
+/**
+ * Handles classes annotated with Lombok @Data, @Getter, @Value, or @Setter.
+ *
+ * Lombok generates public getters/setters at compile time, so every
+ * non-static, non-transient field is serialisable by Jackson. Only field
+ * declarations are scanned; explicit getters in source are ignored because
+ * Lombok generates them anyway.
+ */
+class LombokClassStrategy implements ClassParsingStrategy {
+    parse(text: string, className: string): ParsedProperty[] {
+        const lines = text.split(/\r?\n/);
+        const properties: ParsedProperty[] = [];
+        let inClass = false;
+        let braceDepth = 0;
+        let pendingAnnotationLines: string[] = [];
+
+        for (const ln of lines) {
+            const trimmed = ln.trim();
+
+            // ── Find class declaration ──
+            if (!inClass) {
+                if (new RegExp(`class\\s+${className}\\b`).test(trimmed)) {
+                    inClass = true;
+                    braceDepth += (ln.match(/\{/g) || []).length;
+                    braceDepth -= (ln.match(/\}/g) || []).length;
+                }
+                continue;
+            }
+
+            // ── Track brace depth ──
+            const depthBefore = braceDepth;
+            braceDepth += (ln.match(/\{/g) || []).length;
+            braceDepth -= (ln.match(/\}/g) || []).length;
+            if (braceDepth <= 0) break;         // left class body
+            if (depthBefore > 1) continue;      // inside method / block
+
+            // ── Accumulate annotations ──
+            if (isAnnotationLine(trimmed)) {
+                pendingAnnotationLines.push(trimmed);
+                continue;
+            }
+
+            // ── Field declaration ──
+            const field = matchFieldDeclaration(trimmed);
+            if (field) {
+                const allLines = [...pendingAnnotationLines, trimmed];
+                const annos = collectAnnotationNames(allLines);
+
+                // Exclusion rules
+                const skip =
+                    /\bstatic\b/.test(trimmed) ||
+                    /\btransient\b/.test(trimmed) ||
+                    annos.includes('Transient') ||
+                    (annos.includes('JsonIgnore') && !annos.includes('JsonProperty'));
+
+                if (!skip) {
+                    properties.push({
+                        jsonKey: extractJsonPropertyName(allLines) || field.name,
+                        type: field.type,
+                        annotationLines: allLines,
+                    });
+                }
+            }
+
+            pendingAnnotationLines = [];
+        }
+
+        return properties;
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+//  Strategy: Standard JavaBean
+// ════════════════════════════════════════════════════════════════════════
+
+/**
+ * Handles standard JavaBeans — classes where serialisable properties are
+ * determined by public getters (`getXxx` / `isXxx`) following the JavaBean
+ * convention, rather than Lombok code-generation.
+ *
+ * A property is included when any of the following is true:
+ *  1. A public getter exists (and is not @JsonIgnore'd)
+ *  2. The field itself is public (and not @JsonIgnore'd)
+ *  3. @JsonProperty is present on the field or getter
+ *
+ * Annotations from the backing field AND the getter are merged, with field
+ * annotations taking priority (they're typically where @Schema, @JsonFormat,
+ * etc. are placed).
+ */
+class StandardBeanStrategy implements ClassParsingStrategy {
+    parse(text: string, className: string): ParsedProperty[] {
+        const lines = text.split(/\r?\n/);
+
+        // ──── Internal data structures ────
+        interface FieldInfo {
+            type: string; annotationLines: string[]; annotations: string[];
+            isPublic: boolean; isStatic: boolean; isTransient: boolean;
+            hasJsonIgnore: boolean; hasJsonProperty: boolean;
+        }
+        interface GetterInfo {
+            returnType: string; annotationLines: string[]; annotations: string[];
+            hasJsonIgnore: boolean; hasJsonProperty: boolean;
+            backingField: string;
+        }
+
+        const fields = new Map<string, FieldInfo>();
+        const getters = new Map<string, GetterInfo>();
+
+        // ──── Pass 1: scan class body for fields & getters ────
+        let inClass = false;
+        let braceDepth = 0;
+        let pendingAnnotationNames: string[] = [];
+        let pendingAnnotationLines: string[] = [];
+        let currentGetterJsonName: string | null = null;
+
+        for (const ln of lines) {
+            const trimmed = ln.trim();
+
+            if (!inClass) {
+                if (new RegExp(`class\\s+${className}\\b`).test(trimmed)) {
+                    inClass = true;
+                    braceDepth += (ln.match(/\{/g) || []).length;
+                    braceDepth -= (ln.match(/\}/g) || []).length;
+                }
+                continue;
+            }
+
+            const depthBefore = braceDepth;
+            braceDepth += (ln.match(/\{/g) || []).length;
+            braceDepth -= (ln.match(/\}/g) || []).length;
+            if (braceDepth <= 0) break;
+
+            // Inside getter body → capture return statement for backing field
+            if (depthBefore > 1 && currentGetterJsonName) {
+                const retMatch = /^\s*return\s+(?:this\.)?(\w+)\s*;/.exec(trimmed);
+                if (retMatch) {
+                    const getter = getters.get(currentGetterJsonName);
+                    if (getter) getter.backingField = retMatch[1];
+                }
+                continue;
+            }
+            if (depthBefore > 1) continue;
+
+            currentGetterJsonName = null;
+
+            // Accumulate annotations
+            if (isAnnotationLine(trimmed)) {
+                pendingAnnotationNames.push(trimmed.match(/@(\w+)/)![1]);
+                pendingAnnotationLines.push(trimmed);
+                continue;
+            }
+
+            const inlineAnnos = [...trimmed.matchAll(/@(\w+)/g)].map(m => m[1]);
+            const allAnnotations = [...pendingAnnotationNames, ...inlineAnnos];
+            const allLines = [...pendingAnnotationLines, trimmed];
+
+            // ── Public getter: public Type getXxx() / isXxx() ──
+            const getterMatch = /^public\s+(\S+)\s+(get|is)([A-Z]\w*)\s*\(/.exec(trimmed);
+            if (getterMatch) {
+                const jsonName = getterMatch[3].charAt(0).toLowerCase() + getterMatch[3].slice(1);
+                getters.set(jsonName, {
+                    returnType: getterMatch[1],
+                    annotationLines: [...allLines],
+                    annotations: [...allAnnotations],
+                    hasJsonIgnore: allAnnotations.includes('JsonIgnore'),
+                    hasJsonProperty: allAnnotations.includes('JsonProperty'),
+                    backingField: jsonName,
+                });
+                currentGetterJsonName = jsonName;
+                pendingAnnotationNames = [];
+                pendingAnnotationLines = [];
+                continue;
+            }
+
+            // ── Setter (skip) ──
+            if (/^public\s+void\s+set[A-Z]\w*\s*\(/.test(trimmed)) {
+                pendingAnnotationNames = [];
+                pendingAnnotationLines = [];
+                continue;
+            }
+
+            // ── Field declaration ──
+            const field = matchFieldDeclaration(trimmed);
+            if (field) {
+                fields.set(field.name, {
+                    type: field.type,
+                    annotationLines: [...allLines],
+                    annotations: [...allAnnotations],
+                    isPublic: field.access === 'public',
+                    isStatic: /\bstatic\b/.test(trimmed),
+                    isTransient: /\btransient\b/.test(trimmed),
+                    hasJsonIgnore: allAnnotations.includes('JsonIgnore'),
+                    hasJsonProperty: allAnnotations.includes('JsonProperty'),
+                });
+            }
+
+            pendingAnnotationNames = [];
+            pendingAnnotationLines = [];
+        }
+
+        // ──── Pass 2: merge & apply Jackson visibility rules ────
+
+        // Gather all candidate property names
+        const fieldsBacking = new Set<string>();
+        for (const g of getters.values()) fieldsBacking.add(g.backingField);
+
+        const allPropNames = new Set<string>();
+        for (const name of getters.keys()) allPropNames.add(name);
+        for (const name of fields.keys()) {
+            if (!fieldsBacking.has(name)) allPropNames.add(name);
+        }
+
+        const properties: ParsedProperty[] = [];
+
+        for (const propName of allPropNames) {
+            const getter = getters.get(propName);
+            const backingFieldName = getter?.backingField ?? propName;
+            const field = fields.get(backingFieldName);
+
+            // Always skip static / transient
+            if (field?.isStatic || field?.isTransient) continue;
+            if (field?.annotations.includes('Transient')) continue;
+
+            // @JsonIgnore on getter → excluded (unless field has @JsonProperty)
+            if (getter?.hasJsonIgnore && !field?.hasJsonProperty) continue;
+            // @JsonIgnore on field → excluded (unless getter has @JsonProperty)
+            if (field?.hasJsonIgnore && !getter?.hasJsonProperty) continue;
+
+            // Eligibility: public getter, public field, or @JsonProperty
+            const hasPublicGetter = getter !== undefined && !getter.hasJsonIgnore;
+            const isPublicField = field?.isPublic ?? false;
+            const hasJsonProperty = (field?.hasJsonProperty ?? false) || (getter?.hasJsonProperty ?? false);
+            if (!hasPublicGetter && !isPublicField && !hasJsonProperty) continue;
+
+            // Merge annotation lines: field first (priority), then getter
+            const mergedLines = [
+                ...(field?.annotationLines || []),
+                ...(getter?.annotationLines || []),
+            ];
+            const resolvedType = field?.type || getter?.returnType || 'Object';
+            const jsonKey = extractJsonPropertyName(mergedLines) || propName;
+
+            properties.push({ jsonKey, type: resolvedType, annotationLines: mergedLines });
+        }
+
+        return properties;
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+//  Strategy selection
+// ════════════════════════════════════════════════════════════════════════
+
+/**
+ * Detect whether a class uses Lombok and return the appropriate strategy.
+ *
+ * Looks for @Data, @Getter, @Value (class-level) in the ~500 chars
+ * preceding the class declaration. These Lombok annotations generate
+ * public getters at compile time, which fundamentally changes how
+ * Jackson discovers serialisable properties.
+ */
+function selectStrategy(text: string, className: string): ClassParsingStrategy {
+    const classIdx = text.search(new RegExp(`class\\s+${className}\\b`));
+    if (classIdx >= 0) {
+        const preamble = text.substring(Math.max(0, classIdx - 500), classIdx);
+        if (/@(?:lombok\.)?(?:Data|Getter|Value)\b/.test(preamble)) {
+            return new LombokClassStrategy();
+        }
+    }
+    return new StandardBeanStrategy();
+}
+
+// ════════════════════════════════════════════════════════════════════════
+//  BodyGenerator  (public API unchanged)
+// ════════════════════════════════════════════════════════════════════════
 
 /**
  * Generates a JSON example for a given Java class name by scanning the
- * workspace. Uses `java-parser` AST when possible for accuracy and falls
- * back to regex if parsing fails, which makes the code both accurate and
- * robust.
+ * workspace for the source file, detecting the class style (Lombok vs
+ * standard JavaBean), and delegating to the appropriate parsing strategy.
  */
 export class BodyGenerator {
     private cache = new Map<string, any>();
@@ -31,7 +365,7 @@ export class BodyGenerator {
     async generate(typeName: string): Promise<any> {
         if (!typeName) return {};
 
-        // support fully-qualified names: e.g. com.example.MyDto
+        // Support fully-qualified names: e.g. com.example.MyDto
         const parts = typeName.split('.');
         const simpleName = parts.pop()!;
         const packageHint = parts.length ? parts.join('.') : undefined;
@@ -41,11 +375,10 @@ export class BodyGenerator {
         this.cache.set(typeName, example);
 
         const pattern = `**/${simpleName}.java`;
-        // look for any matching file rather than limiting to one result
-        let files = await vscode.workspace.findFiles(pattern, '**/target/**');
+        let files = await findJavaTypeFiles(simpleName);
 
         if (files.length > 1) {
-            // try to pick the file whose package declaration matches the hint
+            // Try to pick the file whose package declaration matches the hint
             if (packageHint) {
                 let chosen: vscode.Uri | null = null;
                 const pkgRegex = /^\s*package\s+([\w\.]+);/m;
@@ -62,14 +395,12 @@ export class BodyGenerator {
                     files = [chosen];
                 }
             }
-            // if still multiple left, fall back to first file that actually
-            // declares a class with the simple name (ignores package).
+            // If still multiple, fall back to first file that declares the class
             if (files.length > 1) {
                 for (const f of files) {
                     const doc = await vscode.workspace.openTextDocument(f);
                     const text = doc.getText();
-                    const classRegex = new RegExp(`class\\s+${simpleName}\\b`);
-                    if (classRegex.test(text)) {
+                    if (new RegExp(`class\\s+${simpleName}\\b`).test(text)) {
                         files = [f];
                         break;
                     }
@@ -82,318 +413,26 @@ export class BodyGenerator {
         const doc = await vscode.workspace.openTextDocument(files[0]);
         const text = doc.getText();
 
-        // try AST approach first (more precise for nested/annotated types)
-        const astResult = await this.parseWithAst(text, typeName);
-        if (astResult) {
-            Object.assign(example, astResult);
-            return example;
-        }
+        // Select strategy based on Lombok detection and parse properties
+        const strategy = selectStrategy(text, simpleName);
+        const properties = strategy.parse(text, simpleName);
 
-        // fallback to regex if AST fails or isn't available
-        const regexResult = await this.parseWithRegex(text, typeName);
-        Object.assign(example, regexResult);
-        return example;
-    }
-
-    private async parseWithAst(text: string, typeName: string): Promise<any | null> {
-        try {
-            const cst = javaParser(text);
-            const classNode = this.findClassNode(cst, typeName);
-            if (!classNode) return null;
-
-            const result: any = {};
-            const fields = this.getFieldDeclarations(classNode);
-            for (const f of fields) {
-                if (f.modifiers.some((m: string) => /static|transient/.test(m))) continue;
-                if (f.annotations.includes('JsonIgnore')) continue;
-                result[f.name] = await this.defaultForType(f.type);
-            }
-            return result;
-        } catch {
-            return null;
-        }
-    }
-
-    private async parseWithRegex(text: string, typeName: string): Promise<any> {
-        const example: any = {};
-        const lines = text.split(/\r?\n/);
-        let inClass = false;
-        let braceDepth = 0;
-
-        // ---- Two-pass approach ----
-        // Pass 1: collect ALL field declarations and ALL public getters with their annotations.
-        // Pass 2: merge field + getter annotations and decide inclusion per Jackson rules.
-
-        interface FieldInfo {
-            type: string;
-            annotationLines: string[];
-            annotations: string[];
-            isPublic: boolean;
-            isStatic: boolean;
-            isTransient: boolean;
-            hasJsonIgnore: boolean;
-            hasJsonProperty: boolean;
-        }
-
-        interface GetterInfo {
-            returnType: string;
-            annotationLines: string[];
-            annotations: string[];
-            hasJsonIgnore: boolean;
-            hasJsonProperty: boolean;
-            backingField: string; // actual field name from return statement
-        }
-
-        const fields = new Map<string, FieldInfo>();       // fieldName → info
-        const getters = new Map<string, GetterInfo>();      // fieldName (from getter) → getter info
-
-        // Collect annotations from preceding lines
-        let pendingAnnotations: string[] = [];
-        let pendingAnnotationLines: string[] = [];
-
-        // Track when we're inside a getter body to capture the return statement
-        let currentGetterJsonName: string | null = null;
-
-        for (const ln of lines) {
-            const trimmed = ln.trim();
-
-            if (!inClass) {
-                if (new RegExp(`class\\s+${typeName}\\b`).test(trimmed)) {
-                    inClass = true;
-                    braceDepth += (ln.match(/\{/g) || []).length;
-                    braceDepth -= (ln.match(/\}/g) || []).length;
-                }
-                continue;
-            }
-
-            // Track depth BEFORE counting this line's braces so that a line
-            // like "public int getQuarter() {" is recognised at class-body level
-            // (depth 1) even though the { on that same line opens a method body.
-            const depthBeforeLine = braceDepth;
-            braceDepth += (ln.match(/\{/g) || []).length;
-            braceDepth -= (ln.match(/\}/g) || []).length;
-
-            if (braceDepth <= 0) break;
-
-            // Inside a getter body — look for "return this.xxx;" or "return xxx;"
-            // to discover the backing field name (which may differ from the getter name)
-            if (depthBeforeLine > 1 && currentGetterJsonName) {
-                const retMatch = /^\s*return\s+(?:this\.)?(\w+)\s*;/.exec(trimmed);
-                if (retMatch) {
-                    const backingField = retMatch[1];
-                    const getter = getters.get(currentGetterJsonName);
-                    if (getter) {
-                        getter.backingField = backingField;
-                    }
-                }
-                continue;
-            }
-
-            if (depthBeforeLine > 1) continue;
-
-            // Reset getter tracking when we're back at class level
-            currentGetterJsonName = null;
-
-            // Accumulate annotations from their own lines
-            const annoMatch = /^@(\w+)/.exec(trimmed);
-            if (annoMatch && !/(?:private|public|protected)\s/.test(trimmed) && !trimmed.includes(';')) {
-                pendingAnnotations.push(annoMatch[1]);
-                pendingAnnotationLines.push(trimmed);
-                continue;
-            }
-
-            const inlineAnnos = [...trimmed.matchAll(/@(\w+)/g)].map(m => m[1]);
-            const allAnnotations = [...pendingAnnotations, ...inlineAnnos];
-            const allLines = [...pendingAnnotationLines, trimmed];
-
-            // Detect public getter: public Type getXxx() or public boolean isXxx()
-            const getterMatch = /^public\s+(\S+)\s+(get|is)([A-Z]\w*)\s*\(/.exec(trimmed);
-            if (getterMatch) {
-                const returnType = getterMatch[1];
-                const namePart = getterMatch[3];
-                const jsonName = namePart.charAt(0).toLowerCase() + namePart.slice(1);
-
-                getters.set(jsonName, {
-                    returnType,
-                    annotationLines: [...allLines],
-                    annotations: [...allAnnotations],
-                    hasJsonIgnore: allAnnotations.includes('JsonIgnore'),
-                    hasJsonProperty: allAnnotations.includes('JsonProperty'),
-                    backingField: jsonName // default: assume field name matches getter
-                });
-                currentGetterJsonName = jsonName;
-                pendingAnnotations = [];
-                pendingAnnotationLines = [];
-                continue;
-            }
-
-            // Detect setter (skip, but reset pending annotations)
-            if (/^public\s+void\s+set[A-Z]\w*\s*\(/.test(trimmed)) {
-                pendingAnnotations = [];
-                pendingAnnotationLines = [];
-                continue;
-            }
-
-            // Collect ALL field declarations — even those with @JsonIgnore,
-            // because a getter's @JsonProperty can override field-level ignore.
-            const fieldMatch = /(?:(private|public|protected)\s+)?([A-Za-z0-9_<>,\s\[\]?]+?)\s+([A-Za-z0-9_]+)\s*(?:=.*)?;/.exec(trimmed);
-            if (fieldMatch) {
-                let ftype = fieldMatch[2].replace(/\b(final)\b/g, '').trim();
-                ftype = ftype.replace(/@\w+\s*/g, '').trim();
-                const fname = fieldMatch[3];
-                const access = fieldMatch[1] || '';
-                if (ftype && fname && !/^(class|interface|enum|return|if|for|while|void)\b/.test(ftype)) {
-                    fields.set(fname, {
-                        type: ftype,
-                        annotationLines: [...allLines],
-                        annotations: [...allAnnotations],
-                        isPublic: access === 'public',
-                        isStatic: /\bstatic\b/.test(trimmed),
-                        isTransient: /\btransient\b/.test(trimmed),
-                        hasJsonIgnore: allAnnotations.includes('JsonIgnore'),
-                        hasJsonProperty: allAnnotations.includes('JsonProperty')
-                    });
-                }
-            }
-
-            pendingAnnotations = [];
-            pendingAnnotationLines = [];
-        }
-
-        // ---- Build JSON example using Jackson-like visibility rules ----
-        //
-        // Jackson serialization rules (simplified):
-        //  - static / transient fields → always excluded
-        //  - @JsonIgnore on getter → excluded (getter wins over field)
-        //  - @JsonIgnore on field + no getter override → excluded
-        //  - @JsonProperty on field OR getter → included regardless of visibility
-        //  - public getter present (without @JsonIgnore) → included
-        //  - public field (without getter) → included
-        //
-        // Annotations from BOTH field AND getter are merged to determine
-        // the example value, with field annotations taking priority (they're
-        // typically where @Schema, @JsonFormat etc. are placed).
-
-        // Gather all JSON property names.
-        // For getters: the JSON name is derived from the getter (getXxx → xxx).
-        // For fields without a getter: the JSON name is the field name.
-        // A getter's backingField tells us which field declaration it corresponds to.
-        const allJsonNames = new Set<string>();
-
-        // Every getter contributes its JSON name
-        for (const jsonName of getters.keys()) {
-            allJsonNames.add(jsonName);
-        }
-        // Fields without a corresponding getter contribute their own name
-        // A field is "backing a getter" if any getter.backingField === fieldName
-        const fieldsBacking = new Set<string>();
-        for (const getter of getters.values()) {
-            fieldsBacking.add(getter.backingField);
-        }
-        for (const fieldName of fields.keys()) {
-            if (!fieldsBacking.has(fieldName)) {
-                allJsonNames.add(fieldName);
-            }
-        }
-
-        for (const propName of allJsonNames) {
-            const getter = getters.get(propName);
-            // Resolve the backing field: use getter.backingField if available, else propName
-            const backingFieldName = getter?.backingField ?? propName;
-            const field = fields.get(backingFieldName);
-
-            // Always skip static / transient
-            if (field?.isStatic || field?.isTransient) continue;
-            // @Transient annotation (JPA) on the field
-            if (field?.annotations.includes('Transient')) continue;
-
-            // Determine exclusion:
-            // If getter has @JsonIgnore → excluded (unless field has @JsonProperty)
-            if (getter?.hasJsonIgnore && !field?.hasJsonProperty) continue;
-            // If field has @JsonIgnore → excluded unless getter has @JsonProperty
-            if (field?.hasJsonIgnore && !getter?.hasJsonProperty) continue;
-
-            // Determine eligibility:
-            const hasPublicGetter = getter !== undefined && !getter.hasJsonIgnore;
-            const isPublicField = field?.isPublic ?? false;
-            const hasJsonProperty = (field?.hasJsonProperty ?? false) || (getter?.hasJsonProperty ?? false);
-            if (!hasPublicGetter && !isPublicField && !hasJsonProperty) continue;
-
-            // Merge annotations: field first, then getter (field annotations take priority)
-            const mergedAnnotationLines = [
-                ...(field?.annotationLines || []),
-                ...(getter?.annotationLines || [])
-            ];
-
-            // Resolve type: prefer field type (more precise), fall back to getter return type
-            const resolvedType = field?.type || getter?.returnType || 'Object';
-
-            // Resolve JSON key name
-            const jsonKey = this.extractJsonPropertyName(mergedAnnotationLines) || propName;
-
-            // Generate example value
-            const annotationExample = this.extractAnnotationExample(mergedAnnotationLines, resolvedType);
+        // Generate example values from parsed properties
+        for (const prop of properties) {
+            const annotationExample = this.extractAnnotationExample(prop.annotationLines, prop.type);
             if (annotationExample !== undefined) {
-                example[jsonKey] = annotationExample;
+                example[prop.jsonKey] = annotationExample;
             } else {
-                example[jsonKey] = await this.defaultForType(resolvedType);
+                example[prop.jsonKey] = await this.defaultForType(prop.type);
             }
         }
 
         return example;
     }
 
-    private findClassNode(cst: any, name: string): any {
-        let found: any = null;
-        const visit = (node: any) => {
-            if (!node || typeof node !== 'object') return;
-            if (node.name === 'normalClassDeclaration') {
-                const id = node.normalClassDeclaration?.identifier?.[0]?.image;
-                if (id === name) { found = node; return; }
-            }
-            for (const k in node) {
-                const ch = node[k];
-                if (Array.isArray(ch)) ch.forEach(visit);
-                else visit(ch);
-            }
-        };
-        visit(cst);
-        return found;
-    }
-
-    private getFieldDeclarations(classNode: any): Array<{name:string,type:string,modifiers:string[],annotations:string[]}> {
-        const result: any[] = [];
-        const members = classNode.normalClassDeclaration?.classBody?.classBodyDeclarations || [];
-        members.forEach((m: any) => {
-            if (m.fieldDeclaration) {
-                const mods = (m.fieldDeclaration.modifiers || []).map((x: any) => x.annotation ? x.annotation.typeName.identifier : x[0]?.image).filter(Boolean);
-                const ann = (m.fieldDeclaration.modifiers || []).filter((x: any) => x.annotation).map((x: any) => x.annotation.typeName.identifier);
-                const typeNode = m.fieldDeclaration.typeType?.classOrInterfaceType || m.fieldDeclaration.typeType?.primitiveType;
-                const type = typeNode?.identifier ? typeNode.identifier[0].image : (m.fieldDeclaration.typeType?.primitiveType?.[0]?.image || 'Object');
-                const vars = m.fieldDeclaration.variableDeclarators?.variableDeclarator || [];
-                vars.forEach((v: any) => {
-                    const n = v.variableDeclaratorId.identifier[0].image;
-                    result.push({name:n,type,modifiers:mods,annotations:ann});
-                });
-            }
-        });
-        return result;
-    }
-
-    // ----------------------------------------------------------------
+    // ────────────────────────────────────────────────────────────────
     // Annotation-driven example extraction
-    // ----------------------------------------------------------------
-
-    /** Extract @JsonProperty("name") to override the JSON field name. */
-    private extractJsonPropertyName(annotationLines: string[]): string | undefined {
-        for (const line of annotationLines) {
-            if (!/@JsonProperty\b/.test(line)) continue;
-            // @JsonProperty("altName") or @JsonProperty(value = "altName")
-            const m = /\bvalue\s*=\s*"([^"]*)"/.exec(line) || /@JsonProperty\(\s*"([^"]*)"/.exec(line);
-            if (m) return m[1];
-        }
-        return undefined;
-    }
+    // ────────────────────────────────────────────────────────────────
 
     /**
      * Extract an example value from field annotations.

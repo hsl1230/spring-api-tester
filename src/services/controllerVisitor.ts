@@ -1,5 +1,5 @@
 import { BaseJavaCstVisitorWithDefaults } from 'java-parser';
-import { Controller, Endpoint, FormPart } from '../models/endpoint';
+import { ApiResponseInfo, Controller, Endpoint, FormPart, ParameterMeta } from '../models/endpoint';
 import { isMultipartFileType, unwrapBodyType } from '../utils/springTypes';
 
 // utility shared by parser and visitor
@@ -84,6 +84,58 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
 
         const current = this.contextStack[this.contextStack.length - 1];
         current.annotations.push({ name: typeName, attributes });
+
+        // Recurse into container annotations like @ApiResponses({@ApiResponse(...)})
+        // The java-parser CST visitor doesn't automatically traverse children of
+        // overridden visitor methods, so nested annotations inside element values
+        // (e.g. the @ApiResponse entries inside @ApiResponses) are never visited.
+        // We explicitly visit them here to flatten them into the current context.
+        this.visitNestedAnnotations(ctx);
+    }
+
+    /**
+     * Visit nested annotation nodes found in element values of a container
+     * annotation (e.g. @ApiResponses containing @ApiResponse entries).
+     */
+    private visitNestedAnnotations(annotationCtx: any): void {
+        const elementValues: any[] = [];
+
+        // Single value: @Foo(@Bar(...))
+        if (annotationCtx.elementValue) {
+            elementValues.push(annotationCtx.elementValue[0]);
+        }
+
+        // Key-value pairs: @Foo(value = @Bar(...))
+        if (annotationCtx.elementValuePairList) {
+            const pairs = annotationCtx.elementValuePairList[0].children.elementValuePair || [];
+            for (const pair of pairs) {
+                if (pair.children.elementValue) {
+                    elementValues.push(pair.children.elementValue[0]);
+                }
+            }
+        }
+
+        for (const ev of elementValues) {
+            // Direct annotation: @Foo(@Bar(...))
+            if (ev.children?.annotation) {
+                for (const ann of ev.children.annotation) {
+                    this.annotation(ann.children);
+                }
+            }
+
+            // Array of annotations: @Foo({@Bar(...), @Baz(...)})
+            const arrayInit = ev.children?.elementValueArrayInitializer?.[0];
+            if (arrayInit) {
+                const items = arrayInit.children?.elementValueList?.[0]?.children?.elementValue || [];
+                for (const item of items) {
+                    if (item.children?.annotation) {
+                        for (const ann of item.children.annotation) {
+                            this.annotation(ann.children);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     typeIdentifier(ctx: any) {
@@ -270,6 +322,7 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
 
         let path = '';
         let consumes: string[] = [];
+        let produces: string[] = [];
 
         for (const [key, value] of mapping.attributes.entries()) {
             if (key === 'value' || key === 'path') {
@@ -281,6 +334,12 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
                     consumes = value.map(v => v.replace(/^['\"]|['\"]$/g, ''));
                 } else if (typeof value === 'string') {
                     consumes = [value.replace(/^['\"]|['\"]$/g, '')];
+                }
+            } else if (key === 'produces') {
+                if (Array.isArray(value)) {
+                    produces = value.map(v => v.replace(/^['\"]|['\"]$/g, ''));
+                } else if (typeof value === 'string') {
+                    produces = [value.replace(/^['\"]|['\"]$/g, '')];
                 }
             } else if (key === 'method' && mapping.name === 'RequestMapping') {
                 if (typeof value === 'string') {
@@ -308,6 +367,12 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
 
         const params = this.extractParameters(methodDeclCtx);
 
+        // Extract return type from methodHeader → result (the return type declaration)
+        const returnType = this.extractReturnType(methodDeclCtx);
+
+        // Extract OpenAPI annotations from the method
+        const openApiMeta = this.extractOpenApiAnnotations(methodCtx.annotations, classCtx.annotations);
+
         return {
             method,
             path: fullPath,
@@ -315,13 +380,160 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
             line: methodCtx.line,
             pathParams: extractPathParams(fullPath),
             consumes,
+            produces: produces.length > 0 ? produces : undefined,
             headers: params.headers,
             queryParams: params.queryParams,
             hasBody: params.hasBody,
             bodyType: params.bodyType,
             formParts: params.formParts.length > 0 ? params.formParts : undefined,
-            modelAttributeType: params.modelAttributeType
+            modelAttributeType: params.modelAttributeType,
+            returnType: returnType || undefined,
+            // OpenAPI metadata
+            summary: openApiMeta.summary,
+            description: openApiMeta.description,
+            operationId: openApiMeta.operationId,
+            tags: openApiMeta.tags.length > 0 ? openApiMeta.tags : undefined,
+            deprecated: openApiMeta.deprecated || undefined,
+            responses: openApiMeta.responses.length > 0 ? openApiMeta.responses : undefined,
+            parameterMeta: params.parameterMeta.length > 0 ? params.parameterMeta : undefined,
+            security: openApiMeta.security.length > 0 ? openApiMeta.security : undefined,
         };
+    }
+
+    /**
+     * Extract OpenAPI/Swagger annotations from method and class annotations.
+     */
+    private extractOpenApiAnnotations(
+        methodAnnotations: AnnotationInfo[],
+        classAnnotations: AnnotationInfo[]
+    ): {
+        summary?: string;
+        description?: string;
+        operationId?: string;
+        tags: string[];
+        deprecated: boolean;
+        responses: ApiResponseInfo[];
+        security: string[];
+    } {
+        let summary: string | undefined;
+        let description: string | undefined;
+        let operationId: string | undefined;
+        const tags: string[] = [];
+        let deprecated = false;
+        const responses: ApiResponseInfo[] = [];
+        const security: string[] = [];
+
+        // Collect class-level @Tag annotations
+        for (const ann of classAnnotations) {
+            if (ann.name === 'Tag') {
+                const name = this.getAnnotationAttrString(ann, 'name');
+                if (name) tags.push(name);
+            }
+        }
+
+        for (const ann of methodAnnotations) {
+            switch (ann.name) {
+                case 'Operation': {
+                    // @Operation(summary = "...", description = "...", operationId = "...", deprecated = true/false)
+                    summary = this.getAnnotationAttrString(ann, 'summary') || summary;
+                    description = this.getAnnotationAttrString(ann, 'description') || description;
+                    operationId = this.getAnnotationAttrString(ann, 'operationId') || operationId;
+                    const depVal = ann.attributes.get('deprecated');
+                    if (typeof depVal === 'string' && depVal === 'true') deprecated = true;
+                    // tags inside @Operation
+                    const opTags = ann.attributes.get('tags');
+                    if (Array.isArray(opTags)) {
+                        opTags.forEach(t => { const v = t.replace(/^['"]|['"]$/g, ''); if (v) tags.push(v); });
+                    } else if (typeof opTags === 'string') {
+                        const v = opTags.replace(/^['"]|['"]$/g, '');
+                        if (v) tags.push(v);
+                    }
+                    break;
+                }
+                case 'ApiOperation': {
+                    // Swagger 2: @ApiOperation(value = "...", notes = "...", tags = {...})
+                    summary = this.getAnnotationAttrString(ann, 'value') || summary;
+                    description = this.getAnnotationAttrString(ann, 'notes') || description;
+                    const apiOpTags = ann.attributes.get('tags');
+                    if (Array.isArray(apiOpTags)) {
+                        apiOpTags.forEach(t => { const v = t.replace(/^['"]|['"]$/g, ''); if (v) tags.push(v); });
+                    }
+                    break;
+                }
+                case 'Tag': {
+                    const name = this.getAnnotationAttrString(ann, 'name');
+                    if (name) tags.push(name);
+                    break;
+                }
+                case 'Deprecated': {
+                    deprecated = true;
+                    break;
+                }
+                case 'ApiResponse': {
+                    const resp = this.parseApiResponse(ann);
+                    if (resp) responses.push(resp);
+                    break;
+                }
+                case 'ApiResponses': {
+                    // @ApiResponses contains multiple @ApiResponse — these are extracted
+                    // as nested annotations in the CST. The java-parser exposes them as
+                    // an array in the 'value' attribute.
+                    // In practice, they appear as separate annotation nodes in the CST
+                    // when they're written as repeatable annotations, or they're already
+                    // collected individually. We handle the container just in case.
+                    break;
+                }
+                case 'SecurityRequirement': {
+                    const name = this.getAnnotationAttrString(ann, 'name');
+                    if (name) security.push(name);
+                    break;
+                }
+            }
+        }
+
+        return { summary, description, operationId, tags: [...new Set(tags)], deprecated, responses, security };
+    }
+
+    /**
+     * Parse a single @ApiResponse annotation into ApiResponseInfo.
+     */
+    private parseApiResponse(ann: AnnotationInfo): ApiResponseInfo | null {
+        const statusCode = this.getAnnotationAttrString(ann, 'responseCode')
+            || this.getAnnotationAttrString(ann, 'code')
+            || '200';
+        const description = this.getAnnotationAttrString(ann, 'description');
+        // TODO: could parse content = @Content(mediaType = "...", schema = @Schema(implementation = Foo.class))
+        // For now, just capture statusCode and description
+        return { statusCode, description };
+    }
+
+    /**
+     * Get a string attribute from an annotation, stripping quotes.
+     */
+    private getAnnotationAttrString(ann: AnnotationInfo, attrName: string): string | undefined {
+        const val = ann.attributes.get(attrName);
+        if (typeof val === 'string') {
+            const stripped = val.replace(/^['"]|['"]$/g, '');
+            return stripped || undefined;
+        }
+        return undefined;
+    }
+
+    /**
+     * Extract the return type from a methodDeclaration CST node.
+     * CST path: methodHeader → result → unannType
+     */
+    private extractReturnType(methodDeclCtx: any): string {
+        const result = methodDeclCtx.methodHeader?.[0]?.children?.result?.[0];
+        if (!result) return '';
+        // 'void' keyword
+        if (result.children?.Void) return 'void';
+        // unannType
+        const unannType = result.children?.unannType?.[0];
+        if (!unannType) return '';
+        const raw = this.extractUnannTypeName(unannType);
+        // Unwrap wrapper types (ResponseEntity<T> → T, Mono<T> → T, etc.)
+        return unwrapBodyType(raw);
     }
 
     /**
@@ -348,10 +560,12 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
         bodyType?: string;
         formParts: FormPart[];
         modelAttributeType?: string;
+        parameterMeta: ParameterMeta[];
     } {
         const headers: string[] = [];
         const queryParams: string[] = [];
         const formParts: FormPart[] = [];
+        const parameterMeta: ParameterMeta[] = [];
         let hasBody = false;
         let bodyType: string | undefined;
         let modelAttributeType: string | undefined;
@@ -361,7 +575,7 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
             ?.methodDeclarator?.[0]?.children
             ?.formalParameterList?.[0]?.children
             ?.formalParameter;
-        if (!formalParams) return { headers, queryParams, hasBody, bodyType, formParts, modelAttributeType };
+        if (!formalParams) return { headers, queryParams, hasBody, bodyType, formParts, modelAttributeType, parameterMeta };
 
         for (const param of formalParams) {
             // Each formalParameter wraps variableParaRegularParameter
@@ -379,11 +593,18 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
             const unannType = regularParam.unannType?.[0];
             const typeName = unannType ? this.extractUnannTypeName(unannType) : '';
 
+            // Check for @Parameter annotation (OpenAPI 3.0 metadata)
+            const parameterAnn = paramAnnotations.find(a => a.name === 'Parameter');
+            let paramMeta: ParameterMeta | undefined;
+
             for (const ann of paramAnnotations) {
                 if (ann.name === 'RequestHeader') {
                     // Use annotation value attribute if present, otherwise use param name
                     const headerName = this.getAnnotationStringValue(ann) || paramName;
                     headers.push(headerName);
+
+                    // Build parameter metadata from @Parameter if present
+                    paramMeta = this.buildParameterMeta(headerName, 'header', typeName, parameterAnn);
                 } else if (ann.name === 'RequestParam') {
                     if (isMultipartFileType(typeName)) {
                         // @RequestParam("file") MultipartFile → treat as form-data file part
@@ -393,6 +614,13 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
                     } else {
                         const queryName = this.getAnnotationStringValue(ann) || paramName;
                         queryParams.push(queryName);
+
+                        // Build query parameter metadata
+                        const required = ann.attributes.get('required');
+                        paramMeta = this.buildParameterMeta(queryName, 'query', typeName, parameterAnn);
+                        if (paramMeta && typeof required === 'string' && required === 'true') {
+                            paramMeta.required = true;
+                        }
                     }
                 } else if (ann.name === 'RequestBody') {
                     hasBody = true;
@@ -413,9 +641,46 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
                     }
                 }
             }
+
+            // If no Spring binding annotation but there's a @PathVariable
+            const pathVarAnn = paramAnnotations.find(a => a.name === 'PathVariable');
+            if (pathVarAnn) {
+                const pvName = this.getAnnotationStringValue(pathVarAnn) || paramName;
+                paramMeta = this.buildParameterMeta(pvName, 'path', typeName, parameterAnn);
+            }
+
+            if (paramMeta) {
+                parameterMeta.push(paramMeta);
+            }
         }
 
-        return { headers, queryParams, hasBody, bodyType, formParts, modelAttributeType };
+        return { headers, queryParams, hasBody, bodyType, formParts, modelAttributeType, parameterMeta };
+    }
+
+    /**
+     * Build a ParameterMeta from @Parameter annotation and Java type info.
+     */
+    private buildParameterMeta(
+        name: string,
+        location: 'path' | 'query' | 'header',
+        javaType: string,
+        parameterAnn?: AnnotationInfo
+    ): ParameterMeta {
+        const meta: ParameterMeta = { name, in: location };
+
+        if (parameterAnn) {
+            const desc = this.getAnnotationAttrString(parameterAnn, 'description');
+            if (desc) meta.description = desc;
+            const example = this.getAnnotationAttrString(parameterAnn, 'example');
+            if (example) meta.example = example;
+            const required = parameterAnn.attributes.get('required');
+            if (typeof required === 'string' && required === 'true') meta.required = true;
+            const deprecated = parameterAnn.attributes.get('deprecated');
+            if (typeof deprecated === 'string' && deprecated === 'true') meta.deprecated = true;
+        }
+
+        if (javaType) meta.schemaType = javaType;
+        return meta;
     }
 
     /**

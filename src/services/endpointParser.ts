@@ -1,23 +1,97 @@
 import { parse as javaParser } from 'java-parser';
 import * as vscode from 'vscode';
-import { Controller, Endpoint, FormPart } from '../models/endpoint';
+import { Controller, Endpoint, FormPart, SpringApp } from '../models/endpoint';
+import { baseName, findFilesRecursive, normalizePath } from '../utils/fileUtils';
 import { isMultipartFileType, resolveMediaTypes, unwrapBodyType } from '../utils/springTypes';
 import { ControllerVisitor, extractPathParams } from './controllerVisitor';
+import { SpringAppResolver } from './springAppResolver';
 
 export class EndpointParser {
     // Per-file cache: maps fsPath → controllers found in that file.
     // This allows incremental updates — only the changed file is re-parsed.
     private fileCache = new Map<string, Controller[]>();
     private generatedRe = /_[0-9a-zA-Z]+\.java$/;
+    private appResolver: SpringAppResolver;
+
+    constructor(appResolver?: SpringAppResolver) {
+        this.appResolver = appResolver ?? new SpringAppResolver();
+    }
+
+    /** Clear the per-file cache so the next scan re-parses everything. */
+    clearCache() {
+        this.fileCache.clear();
+    }
+
+    /**
+     * Evict all cached files whose path starts with any of the given
+     * directory prefixes, then rebuild apps from remaining cache.
+     */
+    async evictPaths(dirs: string[]): Promise<SpringApp[]> {
+        const normDirs = dirs.map(d => normalizePath(d.trim()));
+        for (const cachedPath of [...this.fileCache.keys()]) {
+            const norm = normalizePath(cachedPath);
+            if (normDirs.some(dir => norm.startsWith(dir + '/'))) {
+                this.fileCache.delete(cachedPath);
+            }
+        }
+        return this.appResolver.resolveApps(this.getAllCached());
+    }
+
+    /**
+     * Scan only the given directories for Java files, parse them,
+     * add to cache, and rebuild the full app list.
+     */
+    async scanPaths(dirs: string[]): Promise<SpringApp[]> {
+        for (const dir of dirs) {
+            const trimmed = dir.trim();
+            if (!trimmed) continue;
+            try {
+                const uris = await findFilesRecursive(
+                    vscode.Uri.file(trimmed),
+                    /\.java$/,
+                );
+                for (const uri of uris) {
+                    const path = uri.fsPath;
+                    if (this.generatedRe.test(baseName(path))) continue;
+                    if (this.fileCache.has(path)) continue;
+                    try {
+                        const ctrls = await this.parseFile(uri);
+                        this.fileCache.set(path, ctrls);
+                    } catch { /* ignore */ }
+                }
+            } catch { /* ignore invalid dirs */ }
+        }
+        return this.appResolver.resolveApps(this.getAllCached());
+    }
 
     async parseControllers(): Promise<Controller[]> {
+        // 1. Scan current workspace
         const uris = await vscode.workspace.findFiles('**/*.java', '**/{target,build,.history}/**');
+
+        // 2. Scan additional configured paths (outside workspace —
+        // vscode.workspace.findFiles does not cover external directories)
+        const extraPaths: string[] = vscode.workspace.getConfiguration('springApiTester').get('additionalPaths', []);
+        for (const dir of extraPaths) {
+            if (!dir) continue;
+            const trimmed = dir.trim();
+            if (!trimmed) continue;
+            try {
+                const extraUris = await findFilesRecursive(
+                    vscode.Uri.file(trimmed),
+                    /\.java$/,
+                );
+                uris.push(...extraUris);
+            } catch {
+                // ignore invalid paths
+            }
+        }
+
         const controllers: Controller[] = [];
         const seenFiles = new Set<string>();
 
         for (const uri of uris) {
             const path = uri.fsPath;
-            const base = path.split('/').pop() || '';
+            const base = baseName(path);
             if (this.generatedRe.test(base)) continue;
             if (seenFiles.has(path)) continue;
             seenFiles.add(path);
@@ -48,10 +122,19 @@ export class EndpointParser {
     }
 
     /**
-     * Re-parse a single file and update the cache.
-     * Returns the full (merged) controller list so callers can refresh the tree.
+     * Parse all controllers and group them into SpringApp instances
+     * (one per detected project root).
      */
-    async reparseFile(uri: vscode.Uri): Promise<Controller[]> {
+    async parseApps(): Promise<SpringApp[]> {
+        const controllers = await this.parseControllers();
+        return this.appResolver.resolveApps(controllers);
+    }
+
+    /**
+     * Re-parse a single file and update the cache.
+     * Returns the grouped SpringApp list so callers can refresh the tree.
+     */
+    async reparseFile(uri: vscode.Uri): Promise<SpringApp[]> {
         const path = uri.fsPath;
         try {
             const ctrls = await this.parseFile(uri);
@@ -59,13 +142,18 @@ export class EndpointParser {
         } catch {
             this.fileCache.delete(path);
         }
-        return this.getAllCached();
+        return this.appResolver.resolveApps(this.getAllCached());
     }
 
     /** Remove a file from the cache (e.g. on delete). */
-    removeFile(fsPath: string): Controller[] {
+    removeFile(fsPath: string): Promise<SpringApp[]> {
         this.fileCache.delete(fsPath);
-        return this.getAllCached();
+        return this.appResolver.resolveApps(this.getAllCached());
+    }
+
+    /** Return the SpringAppResolver for direct access. */
+    getAppResolver(): SpringAppResolver {
+        return this.appResolver;
     }
 
     /** Return all cached controllers across all files. */
@@ -77,11 +165,32 @@ export class EndpointParser {
         return all;
     }
 
+    /**
+     * Lightweight regex pre-check: returns true if the file text likely
+     * contains a Spring controller.  This avoids the expensive AST parse
+     * for the vast majority of Java files (DTOs, services, utils, etc.).
+     *
+     * Checks for:
+     *  - @RestController or @Controller class-level annotations
+     *  - @RequestMapping / @GetMapping / @PostMapping / etc.
+     */
+    private static readonly CONTROLLER_HINT_RE =
+        /@(?:RestController|Controller)\b|@(?:Request|Get|Post|Put|Delete|Patch)Mapping\b/;
+
+    private looksLikeController(text: string): boolean {
+        return EndpointParser.CONTROLLER_HINT_RE.test(text);
+    }
+
     /** Parse a single file and return the controllers found in it. */
     private async parseFile(uri: vscode.Uri): Promise<Controller[]> {
         const path = uri.fsPath;
         const doc = await vscode.workspace.openTextDocument(uri);
         const text = doc.getText();
+
+        // Fast pre-check: skip expensive AST parsing for non-controller files
+        if (!this.looksLikeController(text)) {
+            return [];
+        }
 
         const parsed = this.parseWithAst(text);
         if (parsed) {

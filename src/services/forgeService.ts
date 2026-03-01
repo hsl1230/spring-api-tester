@@ -1,10 +1,52 @@
 import * as vscode from 'vscode';
 import { Endpoint } from '../models/endpoint';
-import { isBinaryType, isRawTextType } from '../utils/springTypes';
+import { isBinaryType, isRawTextType, resolveMediaType } from '../utils/springTypes';
+import { SchemaGenerator } from './schemaGenerator';
+import { SpringAppResolver } from './springAppResolver';
 
 // lightweight typings recreated here to avoid circular imports
-interface KeyValueEntry { key: string; value: string; enabled?: boolean; type?: string; }
+interface KeyValueEntry {
+    key: string;
+    value: string;
+    enabled?: boolean;
+    type?: 'string' | 'integer' | 'number' | 'boolean' | 'array' | 'file';
+    required?: boolean;
+    description?: string;
+    format?: string;
+    enum?: string[];
+    deprecated?: boolean;
+}
+interface PathParamEntry {
+    value: string;
+    type?: 'string' | 'integer' | 'number' | 'boolean';
+    description?: string;
+    format?: string;
+    enum?: string[];
+    deprecated?: boolean;
+}
 interface RequestBody { type: string; format?: string; content: any; }
+type JSONSchema = Record<string, any>;
+interface ContentDefinition {
+    schema?: JSONSchema;
+    examples?: Record<string, { summary?: string; value: any }>;
+    encoding?: Record<string, any>;
+}
+interface ResponseDefinition {
+    description?: string;
+    contentType?: string;
+    schema?: JSONSchema;
+    content?: Record<string, ContentDefinition>;
+}
+interface ResponseSchemaDefinition {
+    responses: Record<string, ResponseDefinition>;
+    components?: Record<string, JSONSchema>;
+}
+interface BodySchemaDefinition {
+    contentType?: string;
+    schema: JSONSchema;
+    components?: Record<string, JSONSchema>;
+    content?: Record<string, ContentDefinition>;
+}
 interface ForgeRequest {
     id: string;
     name: string;
@@ -12,14 +54,20 @@ interface ForgeRequest {
     url: string;
     headers?: KeyValueEntry[];
     query?: KeyValueEntry[];
-    params?: Record<string,string>;
+    params?: Record<string, string | PathParamEntry>;
     body?: RequestBody | null;
+    description?: string;
+    deprecated?: boolean;
+    responseSchema?: ResponseSchemaDefinition;
+    bodySchema?: BodySchemaDefinition;
 }
 interface RequestContextInput { request: ForgeRequest; readonly?: boolean; allowSave?: boolean; title?: string; collectionName?: string; }
 interface ForgeApi { openRequestContext(options: RequestContextInput): void; }
 
 export class ForgeService {
-    async open(endpoint: Endpoint, nameResolver: any, bodyGen: any) {
+    private schemaGen = new SchemaGenerator();
+
+    async open(endpoint: Endpoint, appResolver: SpringAppResolver, bodyGen: any) {
         const forgeExt = vscode.extensions.getExtension('henry-huang.http-forge');
         if (!forgeExt) {
             vscode.window.showErrorMessage('HTTP Forge not installed');
@@ -31,15 +79,30 @@ export class ForgeService {
             return;
         }
 
+        // Resolve app metadata for context-path and port
+        const appMeta = await appResolver.resolveAppForFile(endpoint.file);
+        const appName = appMeta?.name || 'Spring API';
+        const contextPath = appMeta?.contextPath || '';
+
+        // Prepend context-path to endpoint path
+        let endpointPath = endpoint.path;
+        if (contextPath) {
+            const cp = contextPath.endsWith('/') ? contextPath.slice(0, -1) : contextPath;
+            const ep = endpointPath.startsWith('/') ? endpointPath : '/' + endpointPath;
+            endpointPath = cp + ep;
+        }
+
         // convert Spring-style {id} placeholders into colon syntax used by Forge
-        const urlPath = endpoint.path.replace(/\{([^}]+)\}/g, ':$1');
-        const params = extractPathParams(urlPath);
-        const headers: KeyValueEntry[] = [];
-        const query: KeyValueEntry[] = [];
-        if (endpoint.headers) endpoint.headers.forEach(h => { if (h) headers.push({ key:h, value:'', enabled:true }); });
-        if (endpoint.queryParams) endpoint.queryParams.forEach(q => { if (q) query.push({ key:q, value:'', enabled:true }); });
+        const urlPath = endpointPath.replace(/\{([^}]+)\}/g, ':$1');
+        const params = this.extractPathParams(urlPath, endpoint);
+        const headers = this.buildHeaders(endpoint);
+        const query = this.buildQuery(endpoint);
 
         const body = await this.buildBody(endpoint, bodyGen);
+
+        // Build schema info
+        const bodySchema = await this.buildBodySchema(endpoint);
+        const responseSchema = await this.buildResponseSchema(endpoint);
 
         const payloadRequest: ForgeRequest = {
             id: `spring-${endpoint.method}-${endpoint.path}`,
@@ -49,10 +112,13 @@ export class ForgeService {
             headers,
             query,
             params,
-            body
+            body,
+            // OpenAPI metadata
+            description: endpoint.description || endpoint.summary,
+            deprecated: endpoint.deprecated,
+            bodySchema: bodySchema || undefined,
+            responseSchema: responseSchema || undefined,
         };
-
-        const appName = await nameResolver.resolve() || 'Spring API';
 
         // build a camelCase variable name for the base URL so that each
         // application/collection can have its own environment setting in
@@ -81,6 +147,184 @@ export class ForgeService {
     }
 
     // ----------------------------------------------------------------
+    // Path parameter building — with OpenAPI metadata
+    // ----------------------------------------------------------------
+
+    private extractPathParams(
+        path: string,
+        endpoint: Endpoint
+    ): Record<string, string | PathParamEntry> {
+        const params: Record<string, string | PathParamEntry> = {};
+        const re = /:([a-zA-Z0-9_]+)|\{([a-zA-Z0-9_]+)\}/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(path)) !== null) {
+            const name = m[1] || m[2];
+            // Look for @Parameter metadata for this path param
+            const meta = endpoint.parameterMeta?.find(
+                p => p.in === 'path' && p.name === name
+            );
+            if (meta && (meta.description || meta.example || meta.schemaType)) {
+                const entry: PathParamEntry = {
+                    value: meta.example || '',
+                    description: meta.description,
+                    deprecated: meta.deprecated,
+                };
+                if (meta.schemaType) {
+                    entry.type = SchemaGenerator.javaTypeToParamType(meta.schemaType) as any;
+                    entry.format = SchemaGenerator.javaTypeToFormat(meta.schemaType);
+                }
+                params[name] = entry;
+            } else {
+                params[name] = '';
+            }
+        }
+        return params;
+    }
+
+    // ----------------------------------------------------------------
+    // Header building — with OpenAPI metadata
+    // ----------------------------------------------------------------
+
+    private buildHeaders(endpoint: Endpoint): KeyValueEntry[] {
+        const headers: KeyValueEntry[] = [];
+        if (!endpoint.headers) return headers;
+
+        for (const h of endpoint.headers) {
+            if (!h) continue;
+            const entry: KeyValueEntry = { key: h, value: '', enabled: false };
+            // Look for @Parameter metadata for this header
+            const meta = endpoint.parameterMeta?.find(
+                p => p.in === 'header' && p.name === h
+            );
+            if (meta) {
+                if (meta.description) entry.description = meta.description;
+                if (meta.required !== undefined) entry.required = meta.required;
+                if (meta.deprecated) entry.deprecated = true;
+                if (meta.schemaType) {
+                    entry.type = SchemaGenerator.javaTypeToParamType(meta.schemaType);
+                    entry.format = SchemaGenerator.javaTypeToFormat(meta.schemaType);
+                }
+                if (meta.example) entry.value = meta.example;
+            }
+            headers.push(entry);
+        }
+        return headers;
+    }
+
+    // ----------------------------------------------------------------
+    // Query parameter building — with OpenAPI metadata
+    // ----------------------------------------------------------------
+
+    private buildQuery(endpoint: Endpoint): KeyValueEntry[] {
+        const query: KeyValueEntry[] = [];
+        if (!endpoint.queryParams) return query;
+
+        for (const q of endpoint.queryParams) {
+            if (!q) continue;
+            const entry: KeyValueEntry = { key: q, value: '', enabled: false };
+            // Look for @Parameter metadata for this query param
+            const meta = endpoint.parameterMeta?.find(
+                p => p.in === 'query' && p.name === q
+            );
+            if (meta) {
+                if (meta.description) entry.description = meta.description;
+                if (meta.required !== undefined) entry.required = meta.required;
+                if (meta.deprecated) entry.deprecated = true;
+                if (meta.schemaType) {
+                    entry.type = SchemaGenerator.javaTypeToParamType(meta.schemaType);
+                    entry.format = SchemaGenerator.javaTypeToFormat(meta.schemaType);
+                }
+                if (meta.example) entry.value = meta.example;
+            }
+            query.push(entry);
+        }
+        return query;
+    }
+
+    // ----------------------------------------------------------------
+    // Body Schema building — JSON Schema from Java class
+    // ----------------------------------------------------------------
+
+    private async buildBodySchema(endpoint: Endpoint): Promise<BodySchemaDefinition | null> {
+        if (!endpoint.bodyType && !endpoint.modelAttributeType) return null;
+
+        const typeName = endpoint.bodyType || endpoint.modelAttributeType!;
+        const schema = await this.schemaGen.generate(typeName);
+        if (!schema) return null;
+
+        const consumes = endpoint.consumes || [];
+        let contentType = 'application/json';
+        if (consumes.length > 0) {
+            contentType = resolveMediaType(consumes[0]);
+        }
+
+        return {
+            contentType,
+            schema,
+        };
+    }
+
+    // ----------------------------------------------------------------
+    // Response Schema building — from annotations + return type
+    // ----------------------------------------------------------------
+
+    private async buildResponseSchema(endpoint: Endpoint): Promise<ResponseSchemaDefinition | null> {
+        const responses: Record<string, ResponseDefinition> = {};
+
+        // From @ApiResponse annotations
+        if (endpoint.responses) {
+            for (const resp of endpoint.responses) {
+                const entry: ResponseDefinition = {};
+                if (resp.description) entry.description = resp.description;
+                if (resp.contentType) entry.contentType = resolveMediaType(resp.contentType);
+                if (resp.schemaType) {
+                    const schema = await this.schemaGen.generate(resp.schemaType);
+                    if (schema) entry.schema = schema;
+                }
+                responses[resp.statusCode] = entry;
+            }
+        }
+
+        // If 200 response has no schema but we have a return type, infer it
+        // This covers @ApiResponse(responseCode="200", description="...") without @Content/@Schema
+        if (endpoint.returnType && endpoint.returnType !== 'void') {
+            const existing200 = responses['200'];
+            if (!existing200 || !existing200.schema) {
+                const schema = await this.schemaGen.generateResponseSchema(endpoint.returnType);
+                if (schema) {
+                    const produces = endpoint.produces || ['application/json'];
+                    if (existing200) {
+                        // Merge: keep the annotation description, add inferred schema + contentType
+                        existing200.schema = schema;
+                        if (!existing200.contentType) {
+                            existing200.contentType = resolveMediaType(produces[0]);
+                        }
+                    } else {
+                        responses['200'] = {
+                            description: 'Successful response',
+                            contentType: resolveMediaType(produces[0]),
+                            schema,
+                        };
+                    }
+                }
+            }
+        }
+
+        if (Object.keys(responses).length === 0) return null;
+
+        // Ensure all responses have a contentType from produces (error responses included)
+        const produces = endpoint.produces || ['application/json'];
+        const defaultContentType = resolveMediaType(produces[0]);
+        for (const entry of Object.values(responses)) {
+            if (!entry.contentType) {
+                entry.contentType = defaultContentType;
+            }
+        }
+
+        return { responses };
+    }
+
+    // ----------------------------------------------------------------
     // Body building — supports all major Spring parameter binding styles
     // ----------------------------------------------------------------
 
@@ -94,7 +338,9 @@ export class ForgeService {
      *  4. hasBody flag (fallback) → empty JSON body
      */
     private async buildBody(endpoint: Endpoint, bodyGen: any): Promise<RequestBody | null> {
-        const consumes = endpoint.consumes || [];
+        // Resolve consumes constants (e.g. Constants.APPLICATION_JSON → application/json)
+        // before using them for content-type detection
+        const consumes = (endpoint.consumes || []).map(resolveMediaType);
 
         // --- Helper predicates for content-type matching ---
         const isForm = consumes.some(c => c.includes('x-www-form-urlencoded'));
@@ -226,15 +472,4 @@ function toCamelCase(str: string): string {
     return str
         .replace(/[^a-zA-Z0-9]+(.)/g, (_m, chr) => chr.toUpperCase())
         .replace(/^[A-Z]/, c => c.toLowerCase());
-}
-
-function extractPathParams(path: string): Record<string,string> {
-    const params: Record<string,string> = {};
-    // Match both :param (colon-style) and {param} (brace-style) path variables
-    const re = /:([a-zA-Z0-9_]+)|\{([a-zA-Z0-9_]+)\}/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(path)) !== null) {
-        params[m[1] || m[2]] = '';
-    }
-    return params;
 }

@@ -68,6 +68,28 @@ export function resolveMediaType(raw: string): string {
         if (key.endsWith(raw)) return val;
     }
 
+    // Handle custom constants like Constants.APPLICATION_JSON or BMConstants.JSON_MEDIA_TYPE
+    // Extract the constant name after the last dot and match against known MediaType names
+    const lastDot = raw.lastIndexOf('.');
+    if (lastDot >= 0) {
+        const constName = raw.substring(lastDot + 1);
+        // Try direct match: Constants.APPLICATION_JSON_VALUE → APPLICATION_JSON_VALUE
+        const directKey = `MediaType.${constName}`;
+        if (MEDIA_TYPE_MAP[directKey]) return MEDIA_TYPE_MAP[directKey];
+        // Try with _VALUE suffix: Constants.APPLICATION_JSON → APPLICATION_JSON_VALUE
+        const valueSuffixKey = `MediaType.${constName}_VALUE`;
+        if (MEDIA_TYPE_MAP[valueSuffixKey]) return MEDIA_TYPE_MAP[valueSuffixKey];
+    }
+
+    // Last resort: scan for substring match in constant names
+    const upper = raw.toUpperCase();
+    if (upper.includes('JSON')) return 'application/json';
+    if (upper.includes('XML') && !upper.includes('HTML')) return 'application/xml';
+    if (upper.includes('FORM_URLENCODED')) return 'application/x-www-form-urlencoded';
+    if (upper.includes('MULTIPART')) return 'multipart/form-data';
+    if (upper.includes('TEXT_PLAIN') || upper.includes('PLAIN_TEXT')) return 'text/plain';
+    if (upper.includes('OCTET_STREAM')) return 'application/octet-stream';
+
     return raw; // return as-is if unresolvable
 }
 
