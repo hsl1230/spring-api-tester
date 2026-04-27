@@ -604,7 +604,7 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
                     headers.push(headerName);
 
                     // Build parameter metadata from @Parameter if present
-                    paramMeta = this.buildParameterMeta(headerName, 'header', typeName, parameterAnn);
+                    paramMeta = this.buildParameterMeta(headerName, 'header', typeName, parameterAnn, paramAnnotations);
                 } else if (ann.name === 'RequestParam') {
                     if (isMultipartFileType(typeName)) {
                         // @RequestParam("file") MultipartFile → treat as form-data file part
@@ -617,7 +617,7 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
 
                         // Build query parameter metadata
                         const required = ann.attributes.get('required');
-                        paramMeta = this.buildParameterMeta(queryName, 'query', typeName, parameterAnn);
+                        paramMeta = this.buildParameterMeta(queryName, 'query', typeName, parameterAnn, paramAnnotations);
                         if (paramMeta && typeof required === 'string' && required === 'true') {
                             paramMeta.required = true;
                         }
@@ -646,7 +646,7 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
             const pathVarAnn = paramAnnotations.find(a => a.name === 'PathVariable');
             if (pathVarAnn) {
                 const pvName = this.getAnnotationStringValue(pathVarAnn) || paramName;
-                paramMeta = this.buildParameterMeta(pvName, 'path', typeName, parameterAnn);
+                paramMeta = this.buildParameterMeta(pvName, 'path', typeName, parameterAnn, paramAnnotations);
             }
 
             if (paramMeta) {
@@ -658,13 +658,14 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
     }
 
     /**
-     * Build a ParameterMeta from @Parameter annotation and Java type info.
+     * Build a ParameterMeta from @Parameter annotation, Java type info, and validation annotations.
      */
     private buildParameterMeta(
         name: string,
         location: 'path' | 'query' | 'header',
         javaType: string,
-        parameterAnn?: AnnotationInfo
+        parameterAnn?: AnnotationInfo,
+        allAnnotations?: AnnotationInfo[]
     ): ParameterMeta {
         const meta: ParameterMeta = { name, in: location };
 
@@ -680,7 +681,122 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
         }
 
         if (javaType) meta.schemaType = javaType;
+
+        // Extract constraint metadata from validation/schema annotations
+        if (allAnnotations) {
+            this.extractConstraintAnnotations(meta, allAnnotations);
+        }
+
         return meta;
+    }
+
+    /**
+     * Extract constraint metadata from Java validation annotations on a parameter.
+     * Handles @Schema, @Pattern, @Size, @Min, @Max, @DecimalMin, @DecimalMax,
+     * @Email, @Positive, @PositiveOrZero, @Negative, @NegativeOrZero, @NotNull, @NotBlank, @NotEmpty.
+     */
+    private extractConstraintAnnotations(meta: ParameterMeta, annotations: AnnotationInfo[]): void {
+        for (const ann of annotations) {
+            switch (ann.name) {
+                case 'Schema': {
+                    // @Schema(pattern=..., format=..., minimum=..., maximum=..., minLength=..., maxLength=..., allowableValues=...)
+                    const pattern = this.getAnnotationAttrString(ann, 'pattern');
+                    if (pattern && !meta.pattern) meta.pattern = pattern;
+                    const format = this.getAnnotationAttrString(ann, 'format');
+                    if (format && !meta.format) meta.format = format;
+                    const minimum = this.getAnnotationAttrString(ann, 'minimum');
+                    if (minimum && meta.minimum === undefined) meta.minimum = Number(minimum);
+                    const maximum = this.getAnnotationAttrString(ann, 'maximum');
+                    if (maximum && meta.maximum === undefined) meta.maximum = Number(maximum);
+                    const minLength = this.getAnnotationAttrString(ann, 'minLength');
+                    if (minLength && meta.minLength === undefined) meta.minLength = Number(minLength);
+                    const maxLength = this.getAnnotationAttrString(ann, 'maxLength');
+                    if (maxLength && meta.maxLength === undefined) meta.maxLength = Number(maxLength);
+                    // allowableValues = { "A", "B", "C" }
+                    const enumVals = ann.attributes.get('allowableValues');
+                    if (Array.isArray(enumVals) && !meta.enum) {
+                        meta.enum = enumVals.map(v => v.replace(/^['"]|['"]$/g, '')).filter(Boolean);
+                    }
+                    break;
+                }
+                case 'Pattern': {
+                    // @Pattern(regexp="...")
+                    const regexp = this.getAnnotationAttrString(ann, 'regexp');
+                    if (regexp && !meta.pattern) meta.pattern = regexp;
+                    break;
+                }
+                case 'Size': {
+                    // @Size(min=..., max=...)
+                    const sizeMin = this.getAnnotationAttrString(ann, 'min');
+                    if (sizeMin && meta.minLength === undefined) meta.minLength = Number(sizeMin);
+                    const sizeMax = this.getAnnotationAttrString(ann, 'max');
+                    if (sizeMax && meta.maxLength === undefined) meta.maxLength = Number(sizeMax);
+                    break;
+                }
+                case 'Min': {
+                    // @Min(value) or @Min(123)
+                    const val = this.getAnnotationAttrString(ann, 'value') || this.getAnnotationStringValue(ann);
+                    if (val && meta.minimum === undefined) meta.minimum = Number(val);
+                    break;
+                }
+                case 'Max': {
+                    // @Max(value) or @Max(999)
+                    const val = this.getAnnotationAttrString(ann, 'value') || this.getAnnotationStringValue(ann);
+                    if (val && meta.maximum === undefined) meta.maximum = Number(val);
+                    break;
+                }
+                case 'DecimalMin': {
+                    const val = this.getAnnotationAttrString(ann, 'value') || this.getAnnotationStringValue(ann);
+                    const inclusive = this.getAnnotationAttrString(ann, 'inclusive');
+                    if (val) {
+                        if (inclusive === 'false') {
+                            if (meta.exclusiveMinimum === undefined) meta.exclusiveMinimum = Number(val);
+                        } else {
+                            if (meta.minimum === undefined) meta.minimum = Number(val);
+                        }
+                    }
+                    break;
+                }
+                case 'DecimalMax': {
+                    const val = this.getAnnotationAttrString(ann, 'value') || this.getAnnotationStringValue(ann);
+                    const inclusive = this.getAnnotationAttrString(ann, 'inclusive');
+                    if (val) {
+                        if (inclusive === 'false') {
+                            if (meta.exclusiveMaximum === undefined) meta.exclusiveMaximum = Number(val);
+                        } else {
+                            if (meta.maximum === undefined) meta.maximum = Number(val);
+                        }
+                    }
+                    break;
+                }
+                case 'Email': {
+                    if (!meta.format) meta.format = 'email';
+                    break;
+                }
+                case 'Positive': {
+                    if (meta.exclusiveMinimum === undefined) meta.exclusiveMinimum = 0;
+                    break;
+                }
+                case 'PositiveOrZero': {
+                    if (meta.minimum === undefined) meta.minimum = 0;
+                    break;
+                }
+                case 'Negative': {
+                    if (meta.exclusiveMaximum === undefined) meta.exclusiveMaximum = 0;
+                    break;
+                }
+                case 'NegativeOrZero': {
+                    if (meta.maximum === undefined) meta.maximum = 0;
+                    break;
+                }
+                case 'NotNull':
+                case 'NotBlank':
+                case 'NotEmpty': {
+                    if (meta.required === undefined) meta.required = true;
+                    break;
+                }
+            }
+        }
     }
 
     /**

@@ -147,14 +147,11 @@ export class SpecGenerator {
         while ((m = re.exec(path)) !== null) {
             const name = m[1] || m[2];
             const meta = parameterMeta?.find(p => p.in === 'path' && p.name === name);
-            const param: any = {
-                name,
-                in: 'path',
-                required: true,
-                schema: meta?.schemaType
-                    ? { type: SchemaGenerator.javaTypeToParamType(meta.schemaType), ...(SchemaGenerator.javaTypeToFormat(meta.schemaType) ? { format: SchemaGenerator.javaTypeToFormat(meta.schemaType) } : {}) }
-                    : { type: 'string' }
-            };
+            const schema: any = meta?.schemaType
+                ? { type: SchemaGenerator.javaTypeToParamType(meta.schemaType), ...(SchemaGenerator.javaTypeToFormat(meta.schemaType) ? { format: SchemaGenerator.javaTypeToFormat(meta.schemaType) } : {}) }
+                : { type: 'string' };
+            if (meta) this.applySchemaConstraints(schema, meta);
+            const param: any = { name, in: 'path', required: true, schema };
             if (meta?.description) param.description = meta.description;
             if (meta?.example) param.example = meta.example;
             if (meta?.deprecated) param.deprecated = true;
@@ -167,14 +164,11 @@ export class SpecGenerator {
         if (!headers) return [];
         return headers.filter(h => !!h).map(h => {
             const meta = parameterMeta?.find(p => p.in === 'header' && p.name === h);
-            const param: any = {
-                name: h,
-                in: 'header',
-                required: meta?.required ?? false,
-                schema: meta?.schemaType
-                    ? { type: SchemaGenerator.javaTypeToParamType(meta.schemaType), ...(SchemaGenerator.javaTypeToFormat(meta.schemaType) ? { format: SchemaGenerator.javaTypeToFormat(meta.schemaType) } : {}) }
-                    : { type: 'string' }
-            };
+            const schema: any = meta?.schemaType
+                ? { type: SchemaGenerator.javaTypeToParamType(meta.schemaType), ...(SchemaGenerator.javaTypeToFormat(meta.schemaType) ? { format: SchemaGenerator.javaTypeToFormat(meta.schemaType) } : {}) }
+                : { type: 'string' };
+            if (meta) this.applySchemaConstraints(schema, meta);
+            const param: any = { name: h, in: 'header', required: meta?.required ?? false, schema };
             if (meta?.description) param.description = meta.description;
             if (meta?.example) param.example = meta.example;
             if (meta?.deprecated) param.deprecated = true;
@@ -186,18 +180,29 @@ export class SpecGenerator {
         if (!qs) return [];
         return qs.filter(q => !!q).map(q => {
             const meta = parameterMeta?.find(p => p.in === 'query' && p.name === q);
-            const param: any = {
-                name: q,
-                in: 'query',
-                required: meta?.required ?? false,
-                schema: meta?.schemaType
-                    ? { type: SchemaGenerator.javaTypeToParamType(meta.schemaType), ...(SchemaGenerator.javaTypeToFormat(meta.schemaType) ? { format: SchemaGenerator.javaTypeToFormat(meta.schemaType) } : {}) }
-                    : { type: 'string' }
-            };
+            const schema: any = meta?.schemaType
+                ? { type: SchemaGenerator.javaTypeToParamType(meta.schemaType), ...(SchemaGenerator.javaTypeToFormat(meta.schemaType) ? { format: SchemaGenerator.javaTypeToFormat(meta.schemaType) } : {}) }
+                : { type: 'string' };
+            if (meta) this.applySchemaConstraints(schema, meta);
+            const param: any = { name: q, in: 'query', required: meta?.required ?? false, schema };
             if (meta?.description) param.description = meta.description;
             if (meta?.example) param.example = meta.example;
             if (meta?.deprecated) param.deprecated = true;
             return param;
         });
+    }
+
+    /** Apply constraint fields from ParameterMeta to a schema object. */
+    private applySchemaConstraints(schema: any, meta: import('../models/endpoint').ParameterMeta): void {
+        // Override format if annotation-level format is more specific than Java-type format
+        if (meta.format) schema.format = meta.format;
+        if (meta.pattern) schema.pattern = meta.pattern;
+        if (meta.enum && meta.enum.length > 0) schema.enum = meta.enum;
+        if (meta.minimum !== undefined) schema.minimum = meta.minimum;
+        if (meta.maximum !== undefined) schema.maximum = meta.maximum;
+        if (meta.exclusiveMinimum !== undefined) schema.exclusiveMinimum = meta.exclusiveMinimum;
+        if (meta.exclusiveMaximum !== undefined) schema.exclusiveMaximum = meta.exclusiveMaximum;
+        if (meta.minLength !== undefined) schema.minLength = meta.minLength;
+        if (meta.maxLength !== undefined) schema.maxLength = meta.maxLength;
     }
 }

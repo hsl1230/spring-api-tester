@@ -15,6 +15,13 @@ interface KeyValueEntry {
     format?: string;
     enum?: string[];
     deprecated?: boolean;
+    pattern?: string;
+    minimum?: number;
+    maximum?: number;
+    exclusiveMinimum?: number;
+    exclusiveMaximum?: number;
+    minLength?: number;
+    maxLength?: number;
 }
 interface PathParamEntry {
     value: string;
@@ -23,6 +30,13 @@ interface PathParamEntry {
     format?: string;
     enum?: string[];
     deprecated?: boolean;
+    pattern?: string;
+    minimum?: number;
+    maximum?: number;
+    exclusiveMinimum?: number;
+    exclusiveMaximum?: number;
+    minLength?: number;
+    maxLength?: number;
 }
 interface RequestBody { type: string; format?: string; content: any; }
 type JSONSchema = Record<string, any>;
@@ -163,7 +177,7 @@ export class ForgeService {
             const meta = endpoint.parameterMeta?.find(
                 p => p.in === 'path' && p.name === name
             );
-            if (meta && (meta.description || meta.example || meta.schemaType)) {
+            if (meta && (meta.description || meta.example || meta.schemaType || this.hasConstraints(meta))) {
                 const entry: PathParamEntry = {
                     value: meta.example || '',
                     description: meta.description,
@@ -173,6 +187,9 @@ export class ForgeService {
                     entry.type = SchemaGenerator.javaTypeToParamType(meta.schemaType) as any;
                     entry.format = SchemaGenerator.javaTypeToFormat(meta.schemaType);
                 }
+                // Override format if @Schema(format=...) or @Email provided a specific value
+                if (meta.format) entry.format = meta.format;
+                this.applyConstraints(entry, meta);
                 params[name] = entry;
             } else {
                 params[name] = '';
@@ -204,7 +221,10 @@ export class ForgeService {
                     entry.type = SchemaGenerator.javaTypeToParamType(meta.schemaType);
                     entry.format = SchemaGenerator.javaTypeToFormat(meta.schemaType);
                 }
+                // Override format if @Schema(format=...) or @Email provided a specific value
+                if (meta.format) entry.format = meta.format;
                 if (meta.example) entry.value = meta.example;
+                this.applyConstraints(entry, meta);
             }
             headers.push(entry);
         }
@@ -234,7 +254,10 @@ export class ForgeService {
                     entry.type = SchemaGenerator.javaTypeToParamType(meta.schemaType);
                     entry.format = SchemaGenerator.javaTypeToFormat(meta.schemaType);
                 }
+                // Override format if @Schema(format=...) or @Email provided a specific value
+                if (meta.format) entry.format = meta.format;
                 if (meta.example) entry.value = meta.example;
+                this.applyConstraints(entry, meta);
             }
             query.push(entry);
         }
@@ -453,6 +476,33 @@ export class ForgeService {
         }
 
         return null;
+    }
+
+    // ----------------------------------------------------------------
+    // Constraint helpers
+    // ----------------------------------------------------------------
+
+    /** Check if a ParameterMeta has any constraint fields set. */
+    private hasConstraints(meta: import('../models/endpoint').ParameterMeta): boolean {
+        return !!(meta.pattern || meta.format || meta.enum ||
+            meta.minimum !== undefined || meta.maximum !== undefined ||
+            meta.exclusiveMinimum !== undefined || meta.exclusiveMaximum !== undefined ||
+            meta.minLength !== undefined || meta.maxLength !== undefined);
+    }
+
+    /** Apply constraint fields from ParameterMeta to a KeyValueEntry or PathParamEntry. */
+    private applyConstraints(
+        entry: KeyValueEntry | PathParamEntry,
+        meta: import('../models/endpoint').ParameterMeta
+    ): void {
+        if (meta.pattern) entry.pattern = meta.pattern;
+        if (meta.enum && meta.enum.length > 0) (entry as KeyValueEntry).enum = meta.enum;
+        if (meta.minimum !== undefined) entry.minimum = meta.minimum;
+        if (meta.maximum !== undefined) entry.maximum = meta.maximum;
+        if (meta.exclusiveMinimum !== undefined) entry.exclusiveMinimum = meta.exclusiveMinimum;
+        if (meta.exclusiveMaximum !== undefined) entry.exclusiveMaximum = meta.exclusiveMaximum;
+        if (meta.minLength !== undefined) entry.minLength = meta.minLength;
+        if (meta.maxLength !== undefined) entry.maxLength = meta.maxLength;
     }
 }
 

@@ -42,6 +42,16 @@ export interface ParameterMeta {
     example?: string;           // from @Parameter(example=...)
     deprecated?: boolean;       // from @Parameter(deprecated=...)
     schemaType?: string;        // from @Parameter(schema=@Schema(type=...)) or Java type
+    // Constraint fields from validation annotations
+    pattern?: string;           // from @Pattern(regexp=...) or @Schema(pattern=...)
+    format?: string;            // from @Schema(format=...) or @Email
+    enum?: string[];            // from @Schema(allowableValues=...)
+    minimum?: number;           // from @Min or @Schema(minimum=...)
+    maximum?: number;           // from @Max or @Schema(maximum=...)
+    exclusiveMinimum?: number;  // from @DecimalMin(inclusive=false) or @Positive
+    exclusiveMaximum?: number;  // from @DecimalMax(inclusive=false) or @Negative
+    minLength?: number;         // from @Size(min=...) or @Schema(minLength=...)
+    maxLength?: number;         // from @Size(max=...) or @Schema(maxLength=...)
 }
 
 /** A single @RequestPart or @RequestParam MultipartFile parameter in a multipart endpoint. */
