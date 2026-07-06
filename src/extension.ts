@@ -40,6 +40,9 @@ export function activate(context: vscode.ExtensionContext) {
     parser.parseApps().then(apps => {
         if (apps.length > 0) {
             treeProvider.refresh(apps);
+            // Pre-activate HTTP Forge so the first "Test" click doesn't pay
+            // the extension activation cost.
+            vscode.extensions.getExtension('henry-huang.http-forge')?.activate();
         }
     });
 }

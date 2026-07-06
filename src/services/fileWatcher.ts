@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { clearJavaTypeFileCache } from '../utils/fileUtils';
 import { ApiTreeProvider } from './apiTreeProvider';
 import { BodyGenerator } from './bodyGenerator';
 import { EndpointParser } from './endpointParser';
@@ -38,6 +39,9 @@ export class FileWatcher implements vscode.Disposable {
     }
 
     private async onJavaChange(uri: vscode.Uri) {
+        // Invalidate Java type file cache so changed/new files are found
+        clearJavaTypeFileCache();
+
         // Only evict the changed class from the body cache
         const fileName = uri.path.split('/').pop() ?? uri.fsPath.split('\\').pop() ?? '';
         const className = fileName.replace(/\.java$/, '');
@@ -51,6 +55,8 @@ export class FileWatcher implements vscode.Disposable {
     }
 
     private async onJavaDelete(uri: vscode.Uri) {
+        clearJavaTypeFileCache();
+
         const fileName = uri.path.split('/').pop() ?? uri.fsPath.split('\\').pop() ?? '';
         const className = fileName.replace(/\.java$/, '');
         if (className) {

@@ -49,7 +49,21 @@ interface ResponseDefinition {
     description?: string;
     contentType?: string;
     schema?: JSONSchema;
+    examples?: Record<string, any>;
+    headers?: Record<string, KeyValueEntry>;
     content?: Record<string, ContentDefinition>;
+}
+interface OperationExample {
+    name: string;
+    description?: string;
+    value: any;
+}
+interface OperationResponse {
+    description: string;
+    contentType?: string;
+    schema?: JSONSchema;
+    examples?: Record<string, any>;
+    headers?: Record<string, KeyValueEntry>;
 }
 interface ResponseSchemaDefinition {
     responses: Record<string, ResponseDefinition>;
@@ -72,6 +86,12 @@ interface ForgeRequest {
     body?: RequestBody | null;
     description?: string;
     deprecated?: boolean;
+    operationId?: string;
+    summary?: string;
+    tags?: string[];
+    examples?: OperationExample[];
+    responses?: Record<string, OperationResponse>;
+    security?: Record<string, string[]>[];
     responseSchema?: ResponseSchemaDefinition;
     bodySchema?: BodySchemaDefinition;
 }
@@ -114,9 +134,12 @@ export class ForgeService {
 
         const body = await this.buildBody(endpoint, bodyGen);
 
-        // Build schema info
-        const bodySchema = await this.buildBodySchema(endpoint);
-        const responseSchema = await this.buildResponseSchema(endpoint);
+        // Build schema info in parallel — both are independent of each other
+        const [bodySchema, responseSchema] = await Promise.all([
+            this.buildBodySchema(endpoint),
+            this.buildResponseSchema(endpoint),
+        ]);
+        const operationResponses = this.buildOperationResponses(endpoint, responseSchema || undefined);
 
         const payloadRequest: ForgeRequest = {
             id: `spring-${endpoint.method}-${endpoint.path}`,
@@ -130,6 +153,11 @@ export class ForgeService {
             // OpenAPI metadata
             description: endpoint.description || endpoint.summary,
             deprecated: endpoint.deprecated,
+            operationId: endpoint.operationId || this.generateOperationId(endpoint.method, endpoint.path),
+            summary: endpoint.summary,
+            tags: endpoint.tags && endpoint.tags.length > 0 ? endpoint.tags : undefined,
+            responses: operationResponses,
+            security: this.mapSecurityRequirements(endpoint.security),
             bodySchema: bodySchema || undefined,
             responseSchema: responseSchema || undefined,
         };
@@ -300,6 +328,12 @@ export class ForgeService {
                 const entry: ResponseDefinition = {};
                 if (resp.description) entry.description = resp.description;
                 if (resp.contentType) entry.contentType = resolveMediaType(resp.contentType);
+                if (resp.examples && Object.keys(resp.examples).length > 0) {
+                    entry.examples = resp.examples;
+                }
+                if (resp.headers && Object.keys(resp.headers).length > 0) {
+                    entry.headers = this.mapResponseHeaders(resp.headers);
+                }
                 if (resp.schemaType) {
                     const schema = await this.schemaGen.generate(resp.schemaType);
                     if (schema) entry.schema = schema;
@@ -345,6 +379,87 @@ export class ForgeService {
         }
 
         return { responses };
+    }
+
+    private buildOperationResponses(
+        endpoint: Endpoint,
+        responseSchema?: ResponseSchemaDefinition
+    ): Record<string, OperationResponse> | undefined {
+        const result: Record<string, OperationResponse> = {};
+
+        for (const resp of endpoint.responses || []) {
+            const statusCode = resp.statusCode || '200';
+            const mapped: OperationResponse = {
+                description: resp.description || 'Response',
+            };
+            if (resp.contentType) {
+                mapped.contentType = resolveMediaType(resp.contentType);
+            }
+            result[statusCode] = mapped;
+        }
+
+        for (const [statusCode, schemaResp] of Object.entries(responseSchema?.responses || {})) {
+            const mapped: OperationResponse = {
+                description: schemaResp.description || result[statusCode]?.description || 'Response',
+            };
+            if (schemaResp.contentType || result[statusCode]?.contentType) {
+                mapped.contentType = schemaResp.contentType || result[statusCode]?.contentType;
+            }
+            if (schemaResp.schema) {
+                mapped.schema = schemaResp.schema;
+            }
+            if (schemaResp.examples && Object.keys(schemaResp.examples).length > 0) {
+                mapped.examples = schemaResp.examples;
+            } else if (result[statusCode]?.examples && Object.keys(result[statusCode].examples || {}).length > 0) {
+                mapped.examples = result[statusCode].examples;
+            }
+            if (schemaResp.headers && Object.keys(schemaResp.headers).length > 0) {
+                mapped.headers = schemaResp.headers;
+            } else if (result[statusCode]?.headers && Object.keys(result[statusCode].headers || {}).length > 0) {
+                mapped.headers = result[statusCode].headers;
+            }
+            result[statusCode] = mapped;
+        }
+
+        return Object.keys(result).length > 0 ? result : undefined;
+    }
+
+    private mapSecurityRequirements(securityNames?: string[]): Record<string, string[]>[] | undefined {
+        if (!securityNames || securityNames.length === 0) {
+            return undefined;
+        }
+        return securityNames
+            .filter((name): name is string => !!name)
+            .map((name) => ({ [name]: [] }));
+    }
+
+    private mapResponseHeaders(headers: Record<string, any>): Record<string, KeyValueEntry> {
+        const mapped: Record<string, KeyValueEntry> = {};
+
+        for (const [name, header] of Object.entries(headers || {})) {
+            const h = header as any;
+            mapped[name] = {
+                key: name,
+                value: '',
+                ...(h.description && { description: h.description }),
+                ...(h.format && { format: h.format }),
+                ...(h.required !== undefined && { required: h.required }),
+                ...(h.deprecated !== undefined && { deprecated: h.deprecated }),
+                ...(h.schemaType && { type: SchemaGenerator.javaTypeToParamType(h.schemaType) })
+            };
+        }
+
+        return mapped;
+    }
+
+    private generateOperationId(method: string, path: string): string {
+        const normalizedPath = path
+            .replace(/\{([^}]+)\}/g, '$1')
+            .replace(/[^a-zA-Z0-9]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+            .toLowerCase();
+        const safeMethod = (method || 'get').toLowerCase();
+        return `${safeMethod}_${normalizedPath || 'root'}`;
     }
 
     // ----------------------------------------------------------------

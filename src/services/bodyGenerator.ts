@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { findJavaTypeFiles } from '../utils/fileUtils';
+import { findJavaTypeFiles, readFileText } from '../utils/fileUtils';
 
 // ════════════════════════════════════════════════════════════════════════
 //  Types
@@ -383,8 +383,7 @@ export class BodyGenerator {
                 let chosen: vscode.Uri | null = null;
                 const pkgRegex = /^\s*package\s+([\w\.]+);/m;
                 for (const f of files) {
-                    const doc = await vscode.workspace.openTextDocument(f);
-                    const text = doc.getText();
+                    const text = await readFileText(f);
                     const m = pkgRegex.exec(text);
                     if (m && m[1] === packageHint) {
                         chosen = f;
@@ -398,8 +397,7 @@ export class BodyGenerator {
             // If still multiple, fall back to first file that declares the class
             if (files.length > 1) {
                 for (const f of files) {
-                    const doc = await vscode.workspace.openTextDocument(f);
-                    const text = doc.getText();
+                    const text = await readFileText(f);
                     if (new RegExp(`class\\s+${simpleName}\\b`).test(text)) {
                         files = [f];
                         break;
@@ -410,8 +408,7 @@ export class BodyGenerator {
 
         if (files.length === 0) return example;
 
-        const doc = await vscode.workspace.openTextDocument(files[0]);
-        const text = doc.getText();
+        const text = await readFileText(files[0]);
 
         // Select strategy based on Lombok detection and parse properties
         const strategy = selectStrategy(text, simpleName);

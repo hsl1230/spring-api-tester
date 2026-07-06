@@ -288,14 +288,28 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
         const children = elmCtx.children;
         if (!children) return undefined;
 
+        // Direct annotation value: content = @Content(...)
+        if (children.annotation) {
+            const tokens = this.collectTokens(children.annotation[0]);
+            if (tokens.length > 0) {
+                return tokens.map((t: any) => t.image).join('');
+            }
+        }
+
         // Array values: elementValueArrayInitializer → elementValueList → elementValue[]
         if (children.elementValueArrayInitializer) {
             const arrayInit = children.elementValueArrayInitializer[0];
             const elementValues = arrayInit.children?.elementValueList?.[0]?.children?.elementValue;
             if (elementValues) {
                 const values = elementValues
-                    .map((ev: any) => this.extractElementValue(ev))
-                    .filter((v: any): v is string => typeof v === 'string');
+                    .map((ev: any) => {
+                        const value = this.extractElementValue(ev);
+                        if (Array.isArray(value)) {
+                            return value.join(',');
+                        }
+                        return value;
+                    })
+                    .filter((v: any): v is string => typeof v === 'string' && v.length > 0);
                 return values;
             }
             return [];
@@ -502,9 +516,142 @@ export class ControllerVisitor extends BaseJavaCstVisitorWithDefaults {
             || this.getAnnotationAttrString(ann, 'code')
             || '200';
         const description = this.getAnnotationAttrString(ann, 'description');
-        // TODO: could parse content = @Content(mediaType = "...", schema = @Schema(implementation = Foo.class))
-        // For now, just capture statusCode and description
-        return { statusCode, description };
+
+        const contentRaw = this.getAnnotationAttrRaw(ann, 'content');
+        const mediaType = contentRaw ? this.extractAttrFromRaw(contentRaw, 'mediaType') : undefined;
+        const schemaType = contentRaw
+            ? this.extractImplementationType(contentRaw)
+            : this.extractImplementationType(this.getAnnotationAttrRaw(ann, 'schema'));
+        const examples = contentRaw ? this.extractExampleObjects(contentRaw) : undefined;
+
+        const headersRaw = this.getAnnotationAttrRaw(ann, 'headers');
+        const headers = headersRaw ? this.extractHeaderObjects(headersRaw) : undefined;
+
+        return {
+            statusCode,
+            description,
+            ...(mediaType && { contentType: mediaType }),
+            ...(schemaType && { schemaType }),
+            ...(examples && Object.keys(examples).length > 0 && { examples }),
+            ...(headers && Object.keys(headers).length > 0 && { headers }),
+        };
+    }
+
+    /**
+     * Get a raw attribute value from an annotation without quote stripping.
+     */
+    private getAnnotationAttrRaw(ann: AnnotationInfo, attrName: string): string | undefined {
+        const val = ann.attributes.get(attrName);
+        if (typeof val === 'string') {
+            return val;
+        }
+        if (Array.isArray(val)) {
+            return val.join(',');
+        }
+        return undefined;
+    }
+
+    /**
+     * Extract a string attribute from a raw annotation expression.
+     * Example: mediaType="application/json" -> application/json
+     */
+    private extractAttrFromRaw(raw: string, attrName: string): string | undefined {
+        const re = new RegExp(`${attrName}\\s*=\\s*([\"'])(.*?)\\1`);
+        const m = raw.match(re);
+        return m?.[2];
+    }
+
+    /**
+     * Extract implementation type from @Schema(implementation=Foo.class).
+     */
+    private extractImplementationType(raw?: string): string | undefined {
+        if (!raw) return undefined;
+        const m = raw.match(/implementation\s*=\s*([A-Za-z0-9_$.<>?]+)\.class/);
+        if (!m?.[1]) return undefined;
+
+        let type = m[1];
+        // Strip package prefix and keep class name (+ generic suffix if present)
+        type = type.split('.').pop() || type;
+        return unwrapBodyType(type);
+    }
+
+    /**
+     * Extract @ExampleObject(name=..., value=...) blocks from @Content(...).
+     */
+    private extractExampleObjects(raw: string): Record<string, any> | undefined {
+        const result: Record<string, any> = {};
+        const blocks = raw.match(/@ExampleObject\(([^)]*)\)/g) || [];
+
+        let index = 1;
+        for (const block of blocks) {
+            const nameMatch = block.match(/name\s*=\s*"((?:\\.|[^"\\])*)"/);
+            const name = (nameMatch?.[1] || this.extractAttrFromRaw(block, 'name') || `example${index++}`)
+                .replace(/\\"/g, '"')
+                .replace(/\\\\/g, '\\');
+
+            const valueMatch = block.match(/value\s*=\s*"((?:\\.|[^"\\])*)"/);
+            const valueRaw = valueMatch?.[1]
+                ? valueMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+                : this.extractAttrFromRaw(block, 'value');
+            if (!valueRaw) continue;
+
+            const value = this.parseExampleValue(valueRaw);
+            result[name] = value;
+        }
+
+        return Object.keys(result).length > 0 ? result : undefined;
+    }
+
+    /**
+     * Extract @Header(name=..., description=..., schema=@Schema(...)) blocks.
+     */
+    private extractHeaderObjects(raw: string): Record<string, any> | undefined {
+        const result: Record<string, any> = {};
+        const blocks = raw.match(/@Header\(([^)]*)\)/g) || [];
+
+        for (const block of blocks) {
+            const name = this.extractAttrFromRaw(block, 'name') || this.extractAttrFromRaw(block, 'value');
+            if (!name) continue;
+
+            const header: any = {};
+            const description = this.extractAttrFromRaw(block, 'description');
+            if (description) header.description = description;
+
+            const format = this.extractAttrFromRaw(block, 'format');
+            if (format) header.format = format;
+
+            const requiredRaw = block.match(/required\s*=\s*(true|false)/)?.[1];
+            if (requiredRaw) header.required = requiredRaw === 'true';
+
+            const deprecatedRaw = block.match(/deprecated\s*=\s*(true|false)/)?.[1];
+            if (deprecatedRaw) header.deprecated = deprecatedRaw === 'true';
+
+            const schemaType = this.extractAttrFromRaw(block, 'type') || this.extractImplementationType(block);
+            if (schemaType) header.schemaType = schemaType;
+
+            result[name] = header;
+        }
+
+        return Object.keys(result).length > 0 ? result : undefined;
+    }
+
+    /**
+     * Parse an @ExampleObject value payload and coerce JSON strings when possible.
+     */
+    private parseExampleValue(rawValue: string): any {
+        const trimmed = rawValue.trim();
+        if (!trimmed) return '';
+
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+            (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+            try {
+                return JSON.parse(trimmed);
+            } catch {
+                return trimmed;
+            }
+        }
+
+        return trimmed;
     }
 
     /**

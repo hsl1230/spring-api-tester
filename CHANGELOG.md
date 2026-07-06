@@ -2,6 +2,49 @@
 
 All notable changes to the **Spring API Tester** extension will be documented in this file.
 
+## [0.1.11] - 2026-07-05
+
+### Changed
+
+- **README repositioned as the Spring discovery layer for HTTP Forge** — the main README now leads with Spring Boot API discovery, HTTP Forge integration, OpenAPI reuse, and team collaboration instead of reading like a generic endpoint scanner.
+- **Architecture and OpenAPI messaging clarified** — documentation now explains more directly how Spring metadata flows into HTTP Forge and how the resulting OpenAPI contract can be reused for docs, QA, and automation.
+- **Package metadata improved for discoverability** — extension description and keywords now better match searches around Spring Boot APIs, OpenAPI, Swagger UI alternatives, and HTTP Forge integration.
+- **Operation ID fallback generation** now uses `method + normalized path` to provide stable IDs when `@Operation(operationId=...)` is absent.
+- **Bridge model alignment with HTTP Forge/core** — outbound request payloads now match the metadata fields consumed by OpenAPI exporter logic.
+- **Response metadata mapping** — `ForgeService` now propagates response-level examples and headers into exported operation response definitions.
+
+### Added
+
+- **Full OpenAPI metadata pass-through to HTTP Forge** — `ForgeService` now sends enriched request metadata in addition to request shape:
+  - `operationId` (explicit annotation value or generated fallback)
+  - `summary`
+  - `tags` (from Spring OpenAPI/Swagger annotations)
+  - `responses` (per-status response metadata merged from annotations and inferred response schema)
+  - `security` (mapped from `@SecurityRequirement`)
+
+- **Deep `@ApiResponse` extraction** — `ControllerVisitor.parseApiResponse()` now extracts richer response metadata from annotation payloads:
+  - `contentType` from `@Content(mediaType=...)`
+  - `schemaType` from `@Schema(implementation=...)`
+  - `examples` from `@ExampleObject(name=..., value=...)`
+  - `headers` from nested `@Header(...)` definitions
+
+## [0.1.4] - 2026-04-28
+
+### Performance
+
+- **Cached project root detection** — `detectProjectRoots()` results are now cached across tree refreshes and click-to-test operations, eliminating repeated `workspace.findFiles` scans for `pom.xml` / `build.gradle` on every interaction. Cache invalidates automatically when `clearCache()` is called (e.g. on config or properties changes).
+- **Lightweight file reading** — replaced all `workspace.openTextDocument` calls in `EndpointParser`, `SchemaGenerator`, and `BodyGenerator` with `workspace.fs.readFile` + `TextDecoder`. This avoids registering files with VS Code's document model and triggering language features, significantly reducing IPC overhead during bulk scanning.
+- **Parallel file parsing** — uncached Java files are now parsed in parallel batches (30 files per batch via `Promise.all`) instead of sequentially in `parseControllers()`, dramatically reducing initial scan time in large workspaces.
+- **Cached Java type file lookups** — `findJavaTypeFiles()` results are cached with a 30-second TTL, preventing duplicate `workspace.findFiles` calls when the same class is resolved multiple times during a single operation (e.g. body + body schema + response schema all resolving the same DTO).
+- **Parallel directory walking** — `findFilesRecursive()` now processes all directories at the same depth concurrently (parallel BFS) instead of sequentially, improving scan speed for external paths with deep directory trees.
+- **Parallel schema generation** — `buildBodySchema()` and `buildResponseSchema()` in `ForgeService.open()` now run concurrently via `Promise.all` instead of sequentially.
+- **HTTP Forge pre-activation** — after initial tree population, HTTP Forge is pre-activated in the background so the first "Test" click doesn't pay the extension activation cost.
+
+### Added
+
+- **`readFileText()` utility** — shared lightweight file reader in `fileUtils.ts` used across `SchemaGenerator` and `BodyGenerator` for consistent, fast file access.
+- **`clearJavaTypeFileCache()` utility** — exported function to invalidate the Java type file cache; called automatically by `FileWatcher` on Java file create/change/delete events.
+
 ## [0.1.3] - 2026-03-01
 
 ### Added

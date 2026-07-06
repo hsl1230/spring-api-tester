@@ -1,5 +1,4 @@
-import * as vscode from 'vscode';
-import { findJavaTypeFiles } from '../utils/fileUtils';
+import { findJavaTypeFiles, readFileText } from '../utils/fileUtils';
 import { unwrapBodyType } from '../utils/springTypes';
 
 /**
@@ -56,8 +55,7 @@ export class SchemaGenerator {
         if (files.length > 1 && packageHint) {
             const pkgRegex = /^\s*package\s+([\w.]+);/m;
             for (const f of files) {
-                const doc = await vscode.workspace.openTextDocument(f);
-                const text = doc.getText();
+                const text = await readFileText(f);
                 const m = pkgRegex.exec(text);
                 if (m && m[1] === packageHint) {
                     files = [f];
@@ -80,8 +78,7 @@ export class SchemaGenerator {
             return { type: 'object' };
         }
 
-        const doc = await vscode.workspace.openTextDocument(files[0]);
-        const text = doc.getText();
+        const text = await readFileText(files[0]);
 
         // Build a map from type parameters (T, U, etc.) to actual types
         const typeParamMap = this.buildTypeParamMap(text, simpleName, genericArgs);

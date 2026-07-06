@@ -89,6 +89,9 @@ export class EndpointParser {
         const controllers: Controller[] = [];
         const seenFiles = new Set<string>();
 
+        // Separate URIs into cached (instant) and uncached (need parsing)
+        const toParse: vscode.Uri[] = [];
+
         for (const uri of uris) {
             const path = uri.fsPath;
             const base = baseName(path);
@@ -102,12 +105,23 @@ export class EndpointParser {
                 continue;
             }
 
-            try {
-                const ctrls = await this.parseFile(uri);
-                this.fileCache.set(path, ctrls);
+            toParse.push(uri);
+        }
+
+        // Parse uncached files in parallel batches for significantly faster scanning
+        const BATCH_SIZE = 30;
+        for (let i = 0; i < toParse.length; i += BATCH_SIZE) {
+            const batch = toParse.slice(i, i + BATCH_SIZE);
+            const results = await Promise.all(
+                batch.map(uri =>
+                    this.parseFile(uri)
+                        .then(ctrls => ({ uri, ctrls }))
+                        .catch(() => ({ uri, ctrls: [] as Controller[] }))
+                )
+            );
+            for (const { uri, ctrls } of results) {
+                this.fileCache.set(uri.fsPath, ctrls);
                 controllers.push(...ctrls);
-            } catch {
-                // ignore individual file errors
             }
         }
 
@@ -184,8 +198,11 @@ export class EndpointParser {
     /** Parse a single file and return the controllers found in it. */
     private async parseFile(uri: vscode.Uri): Promise<Controller[]> {
         const path = uri.fsPath;
-        const doc = await vscode.workspace.openTextDocument(uri);
-        const text = doc.getText();
+        // Use lightweight fs.readFile instead of openTextDocument to avoid
+        // registering the document with VS Code's model and triggering
+        // language features — significantly faster for bulk scanning.
+        const raw = await vscode.workspace.fs.readFile(uri);
+        const text = new TextDecoder().decode(raw);
 
         // Fast pre-check: skip expensive AST parsing for non-controller files
         if (!this.looksLikeController(text)) {

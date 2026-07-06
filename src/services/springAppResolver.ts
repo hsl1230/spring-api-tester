@@ -17,6 +17,9 @@ export class SpringAppResolver {
     /** Cache of project root → SpringApp metadata (name, port, context-path). */
     private metadataCache = new Map<string, { name: string; port?: number; contextPath?: string }>();
 
+    /** Cached project roots to avoid repeated workspace scans. */
+    private rootsCache: string[] | null = null;
+
     // ------------------------------------------------------------------
     // Public API
     // ------------------------------------------------------------------
@@ -88,6 +91,7 @@ export class SpringAppResolver {
     /** Clear cached metadata (e.g. when application.properties changes). */
     clearCache() {
         this.metadataCache.clear();
+        this.rootsCache = null;
     }
 
     /**
@@ -112,9 +116,11 @@ export class SpringAppResolver {
 
     /**
      * Find all project root directories in the workspace by searching for
-     * `pom.xml` and `build.gradle(.kts)`.
+     * `pom.xml` and `build.gradle(.kts)`.  Results are cached; call
+     * `clearCache()` to invalidate (e.g. when build files are added/removed).
      */
     private async detectProjectRoots(): Promise<string[]> {
+        if (this.rootsCache) return this.rootsCache;
         // Scan workspace
         const [pomUris, gradleUris] = await Promise.all([
             vscode.workspace.findFiles('**/pom.xml', '**/{target,build,.history,node_modules}/**'),
@@ -142,7 +148,8 @@ export class SpringAppResolver {
             // The project root is the parent directory of the build file.
             roots.add(dirName(u.fsPath));
         }
-        return [...roots];
+        this.rootsCache = [...roots];
+        return this.rootsCache;
     }
 
     /**

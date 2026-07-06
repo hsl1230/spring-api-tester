@@ -31,6 +31,17 @@ export interface ApiResponseInfo {
     description?: string;       // response description
     contentType?: string;       // media type of the response body
     schemaType?: string;        // Java class name for response body schema
+    examples?: Record<string, any>; // from @ExampleObject(name/value)
+    headers?: Record<string, ApiHeaderInfo>; // from @Header(name=..., schema=@Schema(...))
+}
+
+/** Metadata from @Header annotations nested in @ApiResponse(headers=...). */
+export interface ApiHeaderInfo {
+    description?: string;
+    schemaType?: string;
+    format?: string;
+    required?: boolean;
+    deprecated?: boolean;
 }
 
 /** Metadata from @Parameter annotations on method parameters. */

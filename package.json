@@ -1,8 +1,8 @@
 {
   "name": "spring-api-tester",
   "displayName": "Spring API Tester",
-  "description": "Scans workspace for Spring Boot REST endpoints and lets you test via HTTP Forge",
-  "version": "0.1.3",
+  "description": "Spring Boot API discovery for VS Code and HTTP Forge with OpenAPI reuse",
+  "version": "0.1.11",
   "publisher": "henry-huang",
   "icon": "resources/spring-icon.png",
   "license": "MIT",
@@ -11,10 +11,13 @@
   },
   "keywords": [
     "postman",
+    "http forge",
+    "http-forge",
     "spring boot",
     "spring",
     "spring API",
     "spring boot API",
+    "spring rest api",
     "free postman alternative",
     "postman replacement",
     "thunder client",
@@ -31,11 +34,18 @@
     "api testing",
     "api development",
     "graphql",
-    "collection runner"
+    "collection runner",
+    "openapi",
+    "swagger",
+    "swagger ui"
   ],
   "categories": [
     "Other"
   ],
+  "galleryBanner": {
+    "color": "#1e1e2e",
+    "theme": "dark"
+  },
   "activationEvents": [
     "workspaceContains:**/*.java"
   ],

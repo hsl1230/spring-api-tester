@@ -25,31 +25,49 @@ export async function findFilesRecursive(
     include: RegExp,
 ): Promise<vscode.Uri[]> {
     const results: vscode.Uri[] = [];
-    const queue: vscode.Uri[] = [baseUri];
+    let frontier: vscode.Uri[] = [baseUri];
 
-    while (queue.length > 0) {
-        const dirUri = queue.shift()!;
-        let entries: [string, vscode.FileType][];
-        try {
-            entries = await vscode.workspace.fs.readDirectory(dirUri);
-        } catch {
-            continue; // directory does not exist or is inaccessible
-        }
+    // Parallel BFS: process all directories at the current depth concurrently
+    while (frontier.length > 0) {
+        const reads = frontier.map(async (dirUri) => {
+            try {
+                return await vscode.workspace.fs.readDirectory(dirUri);
+            } catch {
+                return [] as [string, vscode.FileType][];
+            }
+        });
+        const allEntries = await Promise.all(reads);
 
-        for (const [name, type] of entries) {
-            if (type === vscode.FileType.Directory) {
-                if (!SKIP_DIRS.has(name)) {
-                    queue.push(vscode.Uri.joinPath(dirUri, name));
-                }
-            } else if (type === vscode.FileType.File) {
-                if (include.test(name)) {
-                    results.push(vscode.Uri.joinPath(dirUri, name));
+        const nextFrontier: vscode.Uri[] = [];
+        for (let i = 0; i < frontier.length; i++) {
+            const dirUri = frontier[i];
+            for (const [name, type] of allEntries[i]) {
+                if (type === vscode.FileType.Directory) {
+                    if (!SKIP_DIRS.has(name)) {
+                        nextFrontier.push(vscode.Uri.joinPath(dirUri, name));
+                    }
+                } else if (type === vscode.FileType.File) {
+                    if (include.test(name)) {
+                        results.push(vscode.Uri.joinPath(dirUri, name));
+                    }
                 }
             }
         }
+        frontier = nextFrontier;
     }
 
     return results;
+}
+
+/**
+ * Read a file as UTF-8 text using the lightweight `workspace.fs.readFile` API.
+ * Unlike `workspace.openTextDocument`, this does NOT register the file with
+ * VS Code's document model or trigger language features — significantly
+ * faster for bulk / background reads.
+ */
+export async function readFileText(uri: vscode.Uri): Promise<string> {
+    const raw = await vscode.workspace.fs.readFile(uri);
+    return new TextDecoder().decode(raw);
 }
 
 /**
@@ -85,6 +103,19 @@ export function dirName(fsPath: string): string {
 }
 
 /**
+ * Simple in-memory cache for `findJavaTypeFiles` results.
+ * Prevents repeated `workspace.findFiles` calls when the same type
+ * is resolved multiple times in a single operation (e.g. body + schema).
+ */
+const javaTypeFileCache = new Map<string, { ts: number; uris: vscode.Uri[] }>();
+const JAVA_TYPE_CACHE_TTL = 30_000; // 30 seconds
+
+/** Clear the Java type file cache (e.g. when files change on disk). */
+export function clearJavaTypeFileCache(): void {
+    javaTypeFileCache.clear();
+}
+
+/**
  * Find Java files by simple class name across the workspace AND additional
  * configured paths (`springApiTester.additionalPaths`).
  *
@@ -93,6 +124,11 @@ export function dirName(fsPath: string): string {
  * directories (tracked via the setting for controller discovery).
  */
 export async function findJavaTypeFiles(simpleName: string): Promise<vscode.Uri[]> {
+    // Return cached result if still fresh
+    const cached = javaTypeFileCache.get(simpleName);
+    if (cached && Date.now() - cached.ts < JAVA_TYPE_CACHE_TTL) {
+        return cached.uris;
+    }
     const pattern = `**/${simpleName}.java`;
     let files = await vscode.workspace.findFiles(pattern, '**/target/**');
 
@@ -111,5 +147,6 @@ export async function findJavaTypeFiles(simpleName: string): Promise<vscode.Uri[
         }
     }
 
+    javaTypeFileCache.set(simpleName, { ts: Date.now(), uris: files });
     return files;
 }
