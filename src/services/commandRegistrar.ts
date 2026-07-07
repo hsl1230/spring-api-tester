@@ -73,6 +73,44 @@ export class CommandRegistrar {
         );
 
         context.subscriptions.push(
+            vscode.commands.registerCommand('springApiTester.generateHttpForgeCollection', async () => {
+                const apps = await this.parser.parseApps();
+                const nonEmptyApps = apps.filter(app => app.controllers.some(controller => controller.endpoints.length > 0));
+
+                if (nonEmptyApps.length === 0) {
+                    vscode.window.showInformationMessage('No Spring controllers found to generate an HTTP Forge collection');
+                    return;
+                }
+
+                let selectedApp = nonEmptyApps[0];
+                if (nonEmptyApps.length > 1) {
+                    const selection = await vscode.window.showQuickPick(
+                        nonEmptyApps.map(app => {
+                            const endpointCount = app.controllers.reduce((count, controller) => count + controller.endpoints.length, 0);
+                            const portPart = app.port ? `port ${app.port}` : 'port default';
+                            const contextPart = app.contextPath || '/';
+                            return {
+                                label: app.name,
+                                description: `${endpointCount} endpoint${endpointCount === 1 ? '' : 's'} in ${app.controllers.length} controller${app.controllers.length === 1 ? '' : 's'}`,
+                                detail: `${portPart} · context ${contextPart} · ${app.rootDir}`,
+                                app,
+                            };
+                        }),
+                        { placeHolder: 'Select the Spring application to export into an HTTP Forge collection' }
+                    );
+
+                    if (!selection) {
+                        return;
+                    }
+
+                    selectedApp = selection.app;
+                }
+
+                await this.forgeService.generateCollection(selectedApp, this.bodyGen);
+            })
+        );
+
+        context.subscriptions.push(
             vscode.commands.registerCommand('springApiTester.openEndpoint', async (endpointOrItem: Endpoint | { endpoint?: Endpoint }) => {
                 // Called from inline action (ApiTreeItem) or directly with an Endpoint
                 const endpoint = (endpointOrItem as any).endpoint ?? endpointOrItem;

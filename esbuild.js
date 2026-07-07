@@ -26,15 +26,15 @@ async function main() {
 
   if (watch) {
     await extensionCtx.watch();
-    console.log('[Spring API Tester] Watching for changes...');
+    console.log('[Spring API Forge] Watching for changes...');
   } else {
     await extensionCtx.rebuild();
     await extensionCtx.dispose();
-    console.log('[Spring API Tester] Build complete');
+    console.log('[Spring API Forge] Build complete');
   }
 }
 
 main().catch(e => {
-  console.error('[Spring API Tester] Build failed:', e);
+  console.error('[Spring API Forge] Build failed:', e);
   process.exit(1);
 });

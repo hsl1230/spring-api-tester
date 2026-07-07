@@ -1,8 +1,8 @@
 {
   "name": "spring-api-tester",
-  "displayName": "Spring API Tester",
-  "description": "Spring Boot API discovery for VS Code and HTTP Forge with OpenAPI reuse",
-  "version": "0.1.11",
+  "displayName": "Spring API Forge",
+  "description": "Discover, test, and document Spring APIs without Swagger—no app integration, full testing workflows, pure source-to-API in seconds.",
+  "version": "0.1.13",
   "publisher": "henry-huang",
   "icon": "resources/spring-icon.png",
   "license": "MIT",
@@ -10,36 +10,42 @@
     "vscode": "^1.99.3"
   },
   "keywords": [
-    "postman",
+    "swagger alternative",
+    "swagger-free",
+    "no swagger",
     "http forge",
     "http-forge",
-    "spring boot",
-    "spring",
-    "spring API",
-    "spring boot API",
-    "spring rest api",
-    "free postman alternative",
-    "postman replacement",
-    "thunder client",
-    "postman import",
     "http",
     "api",
     "testing",
-    "rest-client",
-    "rest",
-    "insomnia",
-    "request",
-    "api-client",
-    "http-client",
     "api testing",
     "api development",
-    "graphql",
-    "collection runner",
     "openapi",
     "swagger",
-    "swagger ui"
+    "swagger ui",
+    "graphql",
+    "postman",
+    "postman replacement",
+    "free postman alternative",
+    "thunder client",
+    "insomnia",
+    "spring",
+    "spring boot",
+    "spring api",
+    "spring boot api",
+    "spring rest api",
+    "spring boot api testing",
+    "java api testing",
+    "contract testing",
+    "openapi generator",
+    "rest-client",
+    "api-client",
+    "http-client",
+    "request",
+    "collection runner"
   ],
   "categories": [
+    "Testing",
     "Other"
   ],
   "galleryBanner": {
@@ -60,6 +66,8 @@
     "watch": "npm run esbuild-base -- --watch",
     "compile:tsc": "tsc -p ./",
     "watch:tsc": "tsc -watch -p ./",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "package": "npm run clean && npm run build:prod && vsce package",
     "package:dev": "npm run clean && npm run build:dev && vsce package",
     "prepare": "npm run compile"
@@ -68,28 +76,39 @@
     "commands": [
       {
         "command": "springApiTester.list",
-        "title": "Spring API Tester: List Endpoints"
+        "title": "Spring API Forge: Scan Spring Boot Endpoints"
       },
       {
         "command": "springApiTester.generateSpec",
-        "title": "Spring API Tester: Generate API Spec"
+        "title": "Spring API Forge: Generate OpenAPI from Source"
       },
       {
         "command": "springApiTester.showApiPanel",
-        "title": "Spring API Tester: Show API Panel"
+        "title": "Spring API Forge: Show Spring API Explorer"
+      },
+      {
+        "command": "springApiTester.generateHttpForgeCollection",
+        "title": "Spring API Forge: Generate HTTP Forge Collection from Controllers"
       },
       {
         "command": "springApiTester.openEndpoint",
-        "title": "Test",
+        "title": "Open in HTTP Forge",
         "icon": "$(beaker)"
       },
       {
         "command": "springApiTester.goToCode",
-        "title": "Go to Source",
+        "title": "Go to Controller Source",
         "icon": "$(go-to-file)"
       }
     ],
     "menus": {
+      "view/title": [
+        {
+          "command": "springApiTester.generateHttpForgeCollection",
+          "when": "view == springApiTester.apiView",
+          "group": "navigation@1"
+        }
+      ],
       "view/item/context": [
         {
           "command": "springApiTester.openEndpoint",
@@ -107,7 +126,7 @@
       "activitybar": [
         {
           "id": "springApiTester",
-          "title": "Spring API",
+          "title": "Spring APIs",
           "icon": "resources/spring-icon.svg"
         }
       ]
@@ -116,7 +135,7 @@
       "springApiTester": [
         {
           "id": "springApiTester.apiView",
-          "name": "API",
+          "name": "Endpoints",
           "icon": "resources/spring-icon.svg",
           "when": "workspaceFolderCount > 0"
         }
@@ -125,11 +144,11 @@
     "viewsWelcome": [
       {
         "view": "springApiTester.apiView",
-        "contents": "No Spring Boot controllers found.\n[Scan Workspace](command:springApiTester.list)"
+        "contents": "No Spring Boot controllers found yet.\n[Scan Spring Boot Endpoints](command:springApiTester.list)\n[Generate HTTP Forge Collection](command:springApiTester.generateHttpForgeCollection)"
       }
     ],
     "configuration": {
-      "title": "Spring API Tester",
+      "title": "Spring API Forge",
       "properties": {
         "springApiTester.additionalPaths": {
           "type": "array",
@@ -138,6 +157,22 @@
           },
           "default": [],
           "markdownDescription": "Additional local paths to Spring Boot repositories to scan (absolute paths). The current workspace is always scanned."
+        },
+        "springApiTester.confirmBeforeGenerateCollection": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show a confirmation modal before generating/replacing/appending HTTP Forge collections from Spring controllers."
+        },
+        "springApiTester.largeCollectionReplaceWarningThreshold": {
+          "type": "number",
+          "default": 200,
+          "minimum": 1,
+          "markdownDescription": "When replacing an existing HTTP Forge collection with at least this many requests, show an extra destructive-action warning before continuing."
+        },
+        "springApiTester.enableGenerationTelemetryLogs": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Enable structured generation event logs in the VS Code extension host console for diagnostics and telemetry integration."
         }
       }
     }
@@ -157,7 +192,8 @@
     "@vscode/test-electron": "^2.5.2",
     "canvas": "^3.2.1",
     "esbuild": "^0.27.3",
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "vitest": "^2.1.8"
   },
   "extensionDependencies": [
     "henry-huang.http-forge"

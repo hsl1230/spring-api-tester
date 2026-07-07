@@ -1,6 +1,31 @@
 # Changelog
 
-All notable changes to the **Spring API Tester** extension will be documented in this file.
+All notable changes to the **Spring API Forge** extension will be documented in this file.
+
+## [0.1.12] - 2026-07-06
+
+### Added
+
+- **Brand refresh to Spring API Forge** — updated extension display name, command palette labels, and README product naming while keeping package identity (`spring-api-tester`) and existing setting keys stable.
+
+- **Generate HTTP Forge collection from controllers** — new command creates a full HTTP Forge collection from the detected Spring application instead of opening one endpoint at a time.
+- **Application picker for multi-app workspaces** — when multiple Spring Boot apps are detected, the command lets you choose which app to export.
+- **Controller-grouped collection structure** — generated collections are organized into folders by controller and pre-populated with request metadata, schemas, parameters, and example bodies.
+- **Default base URL collection variable** — generated collections include a per-application base URL variable seeded from the detected Spring port and context path.
+- **Append/replace generation modes for existing collections** — when a collection with the same app name already exists, generation now supports replacing it, appending to it, or creating a new incremented collection.
+- **Collision-safe append behavior** — appended folder/request IDs are de-duplicated to avoid ID conflicts when generating into the same collection multiple times.
+- **Target any existing collection during generation** — replace/append flows now support selecting any existing HTTP Forge collection, not only the same-name app collection.
+- **Pre-save generation preview** — collection generation now shows a modal confirmation summary (mode, target collection, controller count, generated requests, and resulting request total) before writing changes.
+- **Configurable confirmation behavior** — added `springApiTester.confirmBeforeGenerateCollection` (default `true`) so power users can disable the pre-save confirmation modal for one-click generation.
+- **Large replace safeguard** — replacing large existing collections now triggers an additional destructive-action warning based on configurable threshold `springApiTester.largeCollectionReplaceWarningThreshold` (default `200`).
+- **Generation telemetry-style logs** — structured generation lifecycle events are now emitted in extension host logs, controlled by `springApiTester.enableGenerationTelemetryLogs` (default `true`).
+- **README onboarding expansion** — documentation now includes a generation walkthrough, command usage guidance, and settings presets (cautious/fast/monorepo) to improve discoverability and adoption.
+- **Vitest test harness** — added unit-test scaffolding (`vitest`, `vitest.config.mjs`) and initial coverage for generation utilities (`countRequestsInItems`, `collectItemIds`, `uniqueId`, `dedupeItemIds`) to protect collection append/merge behavior.
+- **Decision-flow test coverage** — extracted generation decision rules (`chooseCollectionName`, mode labels, resulting-count math, large-replace warning rule) into pure helpers and added focused Vitest coverage for mode selection outcomes.
+- **Integration-style generation flow tests** — added `generationFlowUtils` and corresponding tests covering append mode collisions, replace/create behavior, resulting request counts, and large-replace warning evaluation as combined scenarios.
+- **GitHub Actions CI workflow** — added `.github/workflows/test.yml` to run `npm ci`, `npm test`, and `npm run compile` on push to `main` and all pull requests.
+- **Manual CI runs + debug artifacts** — CI now supports `workflow_dispatch` and uploads test/compile logs as build artifacts for easier troubleshooting in GitHub Actions.
+- **Node version matrix in CI** — GitHub Actions now runs tests/build on Node `18` and `20`, with per-version log artifacts for faster environment-specific debugging.
 
 ## [0.1.11] - 2026-07-05
 

@@ -1,6 +1,14 @@
 import * as vscode from 'vscode';
-import { Endpoint } from '../models/endpoint';
+import { Controller, Endpoint, SpringApp } from '../models/endpoint';
 import { isBinaryType, isRawTextType, resolveMediaType } from '../utils/springTypes';
+import {
+    chooseCollectionName,
+    computeResultingRequestCount,
+    describeGenerationMode,
+    type GenerationMode,
+} from './generationDecisionUtils';
+import { applyGenerationMode, summarizeGenerationFlow } from './generationFlowUtils';
+import { countRequestsInItems } from './generationUtils';
 import { SchemaGenerator } from './schemaGenerator';
 import { SpringAppResolver } from './springAppResolver';
 
@@ -96,61 +104,385 @@ interface ForgeRequest {
     bodySchema?: BodySchemaDefinition;
 }
 interface RequestContextInput { request: ForgeRequest; readonly?: boolean; allowSave?: boolean; title?: string; collectionName?: string; }
-interface ForgeApi { openRequestContext(options: RequestContextInput): void; }
+interface ForgeCollectionRequestItem extends ForgeRequest { type: 'request'; }
+interface ForgeCollectionFolderItem {
+    type: 'folder';
+    id: string;
+    name: string;
+    description?: string;
+    items: ForgeCollectionItem[];
+}
+type ForgeCollectionItem = ForgeCollectionRequestItem | ForgeCollectionFolderItem;
+interface ForgeCollection {
+    id: string;
+    name: string;
+    description?: string;
+    version?: string;
+    variables?: Record<string, string>;
+    items: ForgeCollectionItem[];
+}
+interface ForgeApi {
+    openRequestContext(options: RequestContextInput): void;
+    createCollection(name: string): Promise<ForgeCollection>;
+    saveCollection(collection: ForgeCollection): Promise<void>;
+    getAllCollections?(): ForgeCollection[];
+    openCollectionEditor?(collectionId: string): void;
+    refreshCollections?(): void;
+}
+
+interface GenerationPlan {
+    mode: GenerationMode;
+    targetCollection?: ForgeCollection;
+}
+
+interface QuickPickGenerationChoice extends vscode.QuickPickItem {
+    mode: GenerationMode;
+    targetCollection?: ForgeCollection;
+    requiresTargetSelection?: boolean;
+}
 
 export class ForgeService {
     private schemaGen = new SchemaGenerator();
 
     async open(endpoint: Endpoint, appResolver: SpringAppResolver, bodyGen: any) {
+        const forgeApi = await this.getForgeApi();
+        if (!forgeApi) {
+            return;
+        }
+
+        const appMeta = await appResolver.resolveAppForFile(endpoint.file);
+        const appName = appMeta?.name || 'Spring API';
+        const payloadRequest = await this.buildForgeRequest(endpoint, appName, appMeta?.contextPath || '', bodyGen);
+
+        forgeApi.openRequestContext({
+            title: `Spring: ${endpoint.method} ${endpoint.path}`,
+            readonly: true,
+            allowSave: true,
+            collectionName: appName,
+            request: payloadRequest
+        });
+    }
+
+    async generateCollection(app: SpringApp, bodyGen: any) {
+        this.logGenerationEvent('generate_collection_start', { appName: app.name });
+
+        const forgeApi = await this.getForgeApi();
+        if (!forgeApi) {
+            this.logGenerationEvent('generate_collection_abort_no_api', { appName: app.name });
+            return;
+        }
+
+        const endpointCount = app.controllers.reduce((total, controller) => total + controller.endpoints.length, 0);
+        if (endpointCount === 0) {
+            vscode.window.showInformationMessage(`No endpoints found for ${app.name}`);
+            this.logGenerationEvent('generate_collection_abort_no_endpoints', { appName: app.name });
+            return;
+        }
+
+        const allCollections = forgeApi.getAllCollections?.() || [];
+        const plan = await this.selectGenerationPlan(app.name, allCollections);
+        if (!plan) {
+            this.logGenerationEvent('generate_collection_cancelled_mode_selection', { appName: app.name });
+            return;
+        }
+
+        const existingNames = new Set(allCollections.map((collection) => collection.name));
+        const collectionName = plan.mode === 'create-new'
+            ? chooseCollectionName(app.name, existingNames)
+            : plan.targetCollection!.name;
+        const existingRequestCount = plan.targetCollection
+            ? countRequestsInItems(plan.targetCollection.items || [])
+            : 0;
+
+        this.logGenerationEvent('generate_collection_mode_selected', {
+            appName: app.name,
+            mode: plan.mode,
+            targetCollection: collectionName,
+            existingRequestCount,
+            generatedRequestCount: endpointCount,
+        });
+
+        const replaceWarnThreshold = vscode.workspace
+            .getConfiguration('springApiTester')
+            .get<number>('largeCollectionReplaceWarningThreshold', 200);
+
+        const shouldConfirm = vscode.workspace
+            .getConfiguration('springApiTester')
+            .get<boolean>('confirmBeforeGenerateCollection', true);
+
+        const baseVar = this.getBaseUrlVariableName(app.name);
+        const generatedItems = await this.buildCollectionItems(app.controllers, app.name, app.contextPath || '', bodyGen);
+        const flowSummary = summarizeGenerationFlow({
+            mode: plan.mode,
+            existingItems: plan.targetCollection?.items || [],
+            generatedItems,
+            replaceWarningThreshold: replaceWarnThreshold,
+        });
+
+        if (flowSummary.shouldWarnBeforeReplace) {
+            const proceedLargeReplace = await vscode.window.showWarningMessage(
+                `"${collectionName}" currently has ${flowSummary.existingRequestCount} request${flowSummary.existingRequestCount === 1 ? '' : 's'}. Replacing it will overwrite all existing generated/manual structure in that collection. Continue?`,
+                { modal: true },
+                'Continue'
+            );
+            if (proceedLargeReplace !== 'Continue') {
+                this.logGenerationEvent('generate_collection_cancelled_large_replace_warning', {
+                    appName: app.name,
+                    mode: plan.mode,
+                    targetCollection: collectionName,
+                    existingRequestCount: flowSummary.existingRequestCount,
+                    threshold: replaceWarnThreshold,
+                });
+                return;
+            }
+        }
+
+        if (shouldConfirm) {
+            const shouldContinue = await this.confirmGenerationPlan({
+                appName: app.name,
+                mode: plan.mode,
+                collectionName,
+                controllerCount: app.controllers.length,
+                generatedRequestCount: endpointCount,
+                existingRequestCount,
+            });
+            if (!shouldContinue) {
+                this.logGenerationEvent('generate_collection_cancelled_confirmation', {
+                    appName: app.name,
+                    mode: plan.mode,
+                    targetCollection: collectionName,
+                });
+                return;
+            }
+        }
+
+        let collection: ForgeCollection;
+        if (plan.mode === 'create-new') {
+            collection = await forgeApi.createCollection(collectionName);
+        } else {
+            collection = plan.targetCollection!;
+        }
+
+        collection.description = `Generated from Spring controllers in ${app.name} by Spring API Forge.`;
+        collection.variables = {
+            ...(collection.variables || {}),
+            [baseVar]: this.buildDefaultBaseUrl(app),
+        };
+
+        collection.items = applyGenerationMode(plan.mode, collection.items || [], generatedItems);
+
+        await forgeApi.saveCollection(collection);
+        forgeApi.refreshCollections?.();
+        forgeApi.openCollectionEditor?.(collection.id);
+
+        this.logGenerationEvent('generate_collection_saved', {
+            appName: app.name,
+            mode: plan.mode,
+            targetCollection: collectionName,
+            generatedRequestCount: endpointCount,
+            resultingRequestCount: countRequestsInItems(collection.items || []),
+        });
+
+        if (plan.mode === 'append-existing') {
+            vscode.window.showInformationMessage(
+                `Appended ${endpointCount} request${endpointCount === 1 ? '' : 's'} to HTTP Forge collection "${collectionName}".`
+            );
+        } else if (plan.mode === 'replace-existing') {
+            vscode.window.showInformationMessage(
+                `Replaced HTTP Forge collection "${collectionName}" with ${endpointCount} request${endpointCount === 1 ? '' : 's'} from ${app.controllers.length} controller${app.controllers.length === 1 ? '' : 's'}.`
+            );
+        } else {
+            const suffix = collectionName !== app.name ? ` as "${collectionName}"` : '';
+            vscode.window.showInformationMessage(
+                `Created HTTP Forge collection${suffix} with ${endpointCount} request${endpointCount === 1 ? '' : 's'} from ${app.controllers.length} controller${app.controllers.length === 1 ? '' : 's'}.`
+            );
+        }
+    }
+
+    private async selectGenerationPlan(appName: string, collections: ForgeCollection[]): Promise<GenerationPlan | undefined> {
+        const exact = collections.find((collection) => collection.name === appName);
+
+        const choices: QuickPickGenerationChoice[] = [];
+        if (exact) {
+            choices.push({
+                label: `Replace existing collection: ${exact.name}`,
+                description: 'Overwrite existing requests/folders with freshly generated Spring endpoints',
+                mode: 'replace-existing',
+                targetCollection: exact,
+            });
+            choices.push({
+                label: `Append to existing collection: ${exact.name}`,
+                description: 'Keep existing requests/folders and add new generated controller folders',
+                mode: 'append-existing',
+                targetCollection: exact,
+            });
+        }
+
+        if (collections.length > 0) {
+            choices.push({
+                label: 'Replace another existing collection…',
+                description: 'Choose any collection and overwrite it with generated Spring endpoints',
+                mode: 'replace-existing',
+                requiresTargetSelection: true,
+            });
+            choices.push({
+                label: 'Append to another existing collection…',
+                description: 'Choose any collection and append generated controller folders',
+                mode: 'append-existing',
+                requiresTargetSelection: true,
+            });
+        }
+
+        choices.push({
+            label: 'Create a new collection',
+            description: 'Create another collection with an auto-incremented name',
+            mode: 'create-new',
+        });
+
+        if (!exact && collections.length === 0) {
+            return { mode: 'create-new' };
+        }
+
+        const choice = await vscode.window.showQuickPick(choices, {
+            title: exact ? 'HTTP Forge collection already exists' : 'Choose collection generation mode',
+            placeHolder: `Choose how to generate collection for ${appName}`,
+        });
+
+        if (!choice) {
+            return undefined;
+        }
+
+        if (choice.requiresTargetSelection && !choice.targetCollection) {
+            const selectedTarget = await vscode.window.showQuickPick(
+                collections.map((collection) => {
+                    const requestCount = countRequestsInItems(collection.items || []);
+                    return {
+                        label: collection.name,
+                        description: `${requestCount} existing request${requestCount === 1 ? '' : 's'}`,
+                        detail: collection.description || undefined,
+                        collection,
+                    };
+                }),
+                {
+                    title: 'Select target collection',
+                    placeHolder: choice.mode === 'replace-existing'
+                        ? 'Select collection to replace'
+                        : 'Select collection to append generated endpoints into',
+                }
+            );
+
+            if (!selectedTarget) {
+                return undefined;
+            }
+
+            return {
+                mode: choice.mode,
+                targetCollection: selectedTarget.collection,
+            };
+        }
+
+        return {
+            mode: choice.mode,
+            targetCollection: choice.targetCollection,
+        };
+    }
+
+    private async confirmGenerationPlan(input: {
+        appName: string;
+        mode: GenerationMode;
+        collectionName: string;
+        controllerCount: number;
+        generatedRequestCount: number;
+        existingRequestCount: number;
+    }): Promise<boolean> {
+        const modeLabel = describeGenerationMode(input.mode);
+        const resultingRequestCount = computeResultingRequestCount(
+            input.mode,
+            input.generatedRequestCount,
+            input.existingRequestCount
+        );
+
+        const message =
+            `Generate HTTP Forge collection now?\n` +
+            `Application: ${input.appName}\n` +
+            `Mode: ${modeLabel}\n` +
+            `Target: ${input.collectionName}\n` +
+            `Controllers: ${input.controllerCount}\n` +
+            `Generated requests: ${input.generatedRequestCount}\n` +
+            (input.mode === 'append-existing'
+                ? `Existing requests in target: ${input.existingRequestCount}\n`
+                : '') +
+            `Resulting requests in target: ${resultingRequestCount}`;
+
+        const proceed = await vscode.window.showWarningMessage(
+            message,
+            { modal: true },
+            'Continue'
+        );
+
+        return proceed === 'Continue';
+    }
+
+    private logGenerationEvent(eventName: string, payload?: Record<string, unknown>): void {
+        const enabled = vscode.workspace
+            .getConfiguration('springApiTester')
+            .get<boolean>('enableGenerationTelemetryLogs', true);
+        if (!enabled) {
+            return;
+        }
+
+        const stamp = new Date().toISOString();
+        if (payload && Object.keys(payload).length > 0) {
+            console.info(`[SpringApiTester][Generation][${eventName}] ${stamp}`, payload);
+            return;
+        }
+        console.info(`[SpringApiTester][Generation][${eventName}] ${stamp}`);
+    }
+
+    private async getForgeApi(): Promise<ForgeApi | undefined> {
         const forgeExt = vscode.extensions.getExtension('henry-huang.http-forge');
         if (!forgeExt) {
             vscode.window.showErrorMessage('HTTP Forge not installed');
-            return;
+            return undefined;
         }
+
         const forgeApi = (await forgeExt.activate()) as ForgeApi;
         if (!forgeApi || typeof forgeApi.openRequestContext !== 'function') {
             vscode.window.showErrorMessage('HTTP Forge API unavailable');
-            return;
+            return undefined;
         }
 
-        // Resolve app metadata for context-path and port
-        const appMeta = await appResolver.resolveAppForFile(endpoint.file);
-        const appName = appMeta?.name || 'Spring API';
-        const contextPath = appMeta?.contextPath || '';
+        return forgeApi;
+    }
 
-        // Prepend context-path to endpoint path
-        let endpointPath = endpoint.path;
-        if (contextPath) {
-            const cp = contextPath.endsWith('/') ? contextPath.slice(0, -1) : contextPath;
-            const ep = endpointPath.startsWith('/') ? endpointPath : '/' + endpointPath;
-            endpointPath = cp + ep;
-        }
-
-        // convert Spring-style {id} placeholders into colon syntax used by Forge
+    private async buildForgeRequest(
+        endpoint: Endpoint,
+        appName: string,
+        contextPath: string,
+        bodyGen: any
+    ): Promise<ForgeRequest> {
+        const endpointPath = this.applyContextPath(endpoint.path, contextPath);
         const urlPath = endpointPath.replace(/\{([^}]+)\}/g, ':$1');
         const params = this.extractPathParams(urlPath, endpoint);
         const headers = this.buildHeaders(endpoint);
         const query = this.buildQuery(endpoint);
-
         const body = await this.buildBody(endpoint, bodyGen);
 
-        // Build schema info in parallel — both are independent of each other
         const [bodySchema, responseSchema] = await Promise.all([
             this.buildBodySchema(endpoint),
             this.buildResponseSchema(endpoint),
         ]);
         const operationResponses = this.buildOperationResponses(endpoint, responseSchema || undefined);
 
-        const payloadRequest: ForgeRequest = {
-            id: `spring-${endpoint.method}-${endpoint.path}`,
+        const request: ForgeRequest = {
+            id: this.buildRequestId(appName, endpoint),
             name: `${endpoint.method} ${endpoint.path}`,
             method: endpoint.method,
-            url: urlPath,
+            url: this.prefixBaseUrlVariable(urlPath, appName),
             headers,
             query,
             params,
             body,
-            // OpenAPI metadata
             description: endpoint.description || endpoint.summary,
             deprecated: endpoint.deprecated,
             operationId: endpoint.operationId || this.generateOperationId(endpoint.method, endpoint.path),
@@ -162,30 +494,75 @@ export class ForgeService {
             responseSchema: responseSchema || undefined,
         };
 
-        // build a camelCase variable name for the base URL so that each
-        // application/collection can have its own environment setting in
-        // HTTP Forge.  e.g. "My App" -> myAppBaseUrl
-        const baseVar = toCamelCase(appName) + 'BaseUrl';
+        return request;
+    }
 
-        // prepend the environment variable reference to the path unless the
-        // caller already provided an absolute URL.  We treat any string
-        // beginning with "http://" or "https://" as complete; everything else
-        // should be resolved against the base URL.  Insert a slash between the
-        // variable and the path if one isn't already present.
-        if (!/^https?:\/\//i.test(urlPath)) {
-            const sep = urlPath.startsWith('/') ? '' : '/';
-            payloadRequest.url = `{{${baseVar}}}${sep}${urlPath}`;
-        } else {
-            payloadRequest.url = urlPath;
+    private async buildCollectionItems(
+        controllers: Controller[],
+        appName: string,
+        contextPath: string,
+        bodyGen: any
+    ): Promise<ForgeCollectionItem[]> {
+        const folders: ForgeCollectionItem[] = [];
+
+        for (const controller of controllers) {
+            const requests = await Promise.all(
+                controller.endpoints.map(async (endpoint): Promise<ForgeCollectionRequestItem> => ({
+                    ...(await this.buildForgeRequest(endpoint, appName, contextPath, bodyGen)),
+                    type: 'request',
+                }))
+            );
+
+            folders.push({
+                type: 'folder',
+                id: this.buildFolderId(controller),
+                name: controller.name,
+                description: controller.basePath || undefined,
+                items: requests,
+            });
         }
 
-        forgeApi.openRequestContext({
-            title: `Spring: ${endpoint.method} ${endpoint.path}`,
-            readonly: true,
-            allowSave: true,
-            collectionName: appName,
-            request: payloadRequest
-        });
+        return folders;
+    }
+
+    private applyContextPath(endpointPath: string, contextPath: string): string {
+        if (!contextPath) {
+            return endpointPath;
+        }
+
+        const cp = contextPath.endsWith('/') ? contextPath.slice(0, -1) : contextPath;
+        const ep = endpointPath.startsWith('/') ? endpointPath : '/' + endpointPath;
+        return cp + ep;
+    }
+
+    private getBaseUrlVariableName(appName: string): string {
+        return toCamelCase(appName) + 'BaseUrl';
+    }
+
+    private prefixBaseUrlVariable(urlPath: string, appName: string): string {
+        if (/^https?:\/\//i.test(urlPath)) {
+            return urlPath;
+        }
+
+        const sep = urlPath.startsWith('/') ? '' : '/';
+        const baseVar = this.getBaseUrlVariableName(appName);
+        return `{{${baseVar}}}${sep}${urlPath}`;
+    }
+
+    private buildDefaultBaseUrl(app: SpringApp): string {
+        const port = app.port || 8080;
+        const contextPath = app.contextPath
+            ? (app.contextPath.startsWith('/') ? app.contextPath : `/${app.contextPath}`)
+            : '';
+        return `http://localhost:${port}${contextPath}`;
+    }
+
+    private buildRequestId(appName: string, endpoint: Endpoint): string {
+        return `spring-${slugify(appName)}-${endpoint.line}-${slugify(`${endpoint.method}-${endpoint.path}`)}`;
+    }
+
+    private buildFolderId(controller: Controller): string {
+        return `spring-folder-${controller.line}-${slugify(controller.name)}`;
     }
 
     // ----------------------------------------------------------------
@@ -637,4 +1014,12 @@ function toCamelCase(str: string): string {
     return str
         .replace(/[^a-zA-Z0-9]+(.)/g, (_m, chr) => chr.toUpperCase())
         .replace(/^[A-Z]/, c => c.toLowerCase());
+}
+
+function slugify(value: string): string {
+    return value
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        || 'item';
 }
